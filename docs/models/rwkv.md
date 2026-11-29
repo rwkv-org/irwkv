@@ -29,17 +29,33 @@ Checkpoints must use the canonical `model_type="rwkv"` configuration, safetensor
 
 ### FlashRWKV2 Dependency Contract
 
-`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a4` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
+`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a5` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
 
 - **State & metadata**: `prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_fp16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_metadata`
 - **Fused layer islands**: `infer_embedding_ln0_forward_varlen`, `infer_tmix_postnorm_tokenshift_forward_varlen`, `infer_tmix_wkv_prepare_forward_varlen`, `infer_tmix_wkv7_recurrent_fp32io16_forward_varlen`, `infer_tmix_wkv7_recurrent_fp16_forward_varlen`, `infer_tmix_readout_forward_varlen`, `infer_cmix_forward_varlen`, `infer_post_norm_output_forward_varlen`, `infer_head_linear_all_forward_varlen`
 - **Rapid-Sampling**: `setup_sampling_states`, `infer_sampling_six_parameter_forward_varlen`
+- **LightMTP**: `flashrwkv2.mtp.DraftLoop`, state-only WKV recurrence with `r=None`, and live slot copies with `copy_slots_`
 
 ---
 
 ## Serve a model
 
 RWKV serving defaults to BF16 weights, token activations, and shift states, **FP16 WKV state**, and FP32 internal arithmetic and LM-head logits. Chunked prefill is required.
+
+### LightMTP speculative decoding
+
+LightMTP uses the checkpoint's `mtp_depth` and `mtp.*` weights, or a local
+`mtp_config.json` and `mtp.safetensors` sidecar. Set `IRWKV_RWKV_MTP_DEPTH=0`
+to disable it. A positive override caps the checkpoint's depth. LightMTP
+requires one pipeline stage and uses synchronous scheduling. Eligible greedy
+requests can draft alongside ordinary sampling and chunked prefill requests.
+Mixing penalties, logprobs, or structured output into a batch affects only
+the eligibility of the request that uses them.
+
+The verifier shares a single recurrent scratch layer and retains BF16 inputs
+for the WKV and shift updates. Each commit advances the request by its
+accepted prefix. Mixed verification executes eagerly. Uniform verification
+can replay a FULL CUDA graph when data parallelism is disabled.
 
 | Tensor / Stage | Precision | Notes |
 | --- | --- | --- |

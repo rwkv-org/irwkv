@@ -83,10 +83,20 @@ class RwkvAttentionMetadata:
     num_active_sequences: torch.Tensor | None = None
     validated_metadata: object | None = None
     retain_ticket: bool = False
+    spec: "RwkvSpecMetadata | None" = None
 
     @property
     def is_live(self) -> bool:
         return self.num_active_tokens is not None
+
+
+@dataclass
+class RwkvSpecMetadata:
+    token_indices: torch.Tensor
+    ordinary_rows: torch.Tensor
+    scratch_indices: torch.Tensor | None = None
+    scratch_ticket: object | None = None
+    ordinary_copy: tuple[torch.Tensor, torch.Tensor, object] | None = None
 
 
 class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadata]):

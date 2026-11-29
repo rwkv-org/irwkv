@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+import numpy as np
 import torch
 import torch.nn as nn
 from tqdm import tqdm
@@ -147,6 +148,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         requires_max_query_len: bool = False,
+        spec_decode_query_len: int | None = None,
     ):
         self.irwkv_config = irwkv_config
         self.device = device
@@ -159,6 +161,7 @@ class CudaGraphManager:
         # DBO supports FULL CUDA graphs only.
         self.ubatch_runner = ubatch_runner
         self.requires_max_query_len = requires_max_query_len
+        self.spec_decode_query_len = spec_decode_query_len
 
         self.tp_size = irwkv_config.parallel_config.tensor_parallel_size
         self.is_first_pp_rank = get_pp_group().is_first_rank
@@ -311,6 +314,23 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     descs_by_mode[mixed_mode].append(ubatch_desc)
 
+        if self.spec_decode_query_len and decode_mode == CUDAGraphMode.FULL:
+            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_batch_capacities
+
+            width = self.spec_decode_query_len
+            capacity = min(self.max_num_reqs, max_cg_capture_size // width)
+            if capacity:
+                descs_by_mode[decode_mode].extend(
+                    BatchExecutionDescriptor(
+                        cg_mode=decode_mode,
+                        num_tokens=size * width,
+                        num_reqs=size,
+                        uniform_token_count=width,
+                        max_query_len=width,
+                    )
+                    for size in mtp_batch_capacities(capacity)
+                )
+
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
@@ -459,6 +479,12 @@ class CudaGraphManager:
         key = num_tokens
         if self._graphs_captured and num_tokens > 0 and key in self._candidates:
             for desc in self._candidates[key]:
+                if (
+                    self.spec_decode_query_len is not None
+                    and uniform_token_count == self.spec_decode_query_len
+                    and desc.uniform_token_count != uniform_token_count
+                ):
+                    continue
                 if _is_compatible(
                     desc,
                     num_reqs,
@@ -516,6 +542,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         requires_max_query_len: bool = False,
+        spec_decode_query_len: int | None = None,
     ):
         super().__init__(
             irwkv_config,
@@ -525,6 +552,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
             requires_max_query_len=requires_max_query_len,
+            spec_decode_query_len=spec_decode_query_len,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -648,6 +676,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                spec_verify=(
+                    self.spec_decode_query_len is not None
+                    and desc.uniform_token_count == self.spec_decode_query_len
+                ),
             )
 
             # Capture with dummy rows marked as padding.
@@ -714,6 +746,7 @@ def prepare_inputs_to_capture(
     full_cudagraph: bool,
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
+    spec_verify: bool = False,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -722,6 +755,8 @@ def prepare_inputs_to_capture(
     input_batch = InputBatch.make_dummy(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
+    if spec_verify:
+        input_batch.spec_verify_rows = np.arange(num_reqs, dtype=np.intp)
     if pcp_manager is not None:
         input_batch = pcp_manager.prepare_inputs_to_capture(input_batch)
 

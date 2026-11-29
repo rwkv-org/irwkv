@@ -269,6 +269,9 @@ class ModelRunnerOutput:
     # generated in the current step.
     sampled_token_ids: list[list[int]] = field(default_factory=list)
 
+    # Drafts already staged in the worker's request token buffer.
+    spec_token_ids: dict[str, list[int]] = field(default_factory=dict)
+
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs]

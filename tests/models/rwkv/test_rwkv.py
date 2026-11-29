@@ -45,6 +45,7 @@ from irwkv.v1.attention.backends.rwkv_attn import (
 from irwkv.v1.core.kv_cache_manager import KVCacheManager
 from irwkv.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from irwkv.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
+from irwkv.v1.outputs import ModelRunnerOutput
 from irwkv.v1.request import Request
 from irwkv.v1.worker.gpu.model_states.rwkv import (
     RwkvModelState,
@@ -89,7 +90,8 @@ class _FakeStateHandle:
 
 def _fake_flashrwkv2() -> ModuleType:
     module: Any = ModuleType("flashrwkv2")
-    module.__version__ = "0.2.0a4"
+    module.__version__ = "0.2.0a5"
+    module.mtp = SimpleNamespace(DraftLoop=object)
 
     module.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor = _FakeStateHandle
     module.prepare_tmix_wkv7_recurrent_fp16_state_from_tensor = _FakeStateHandle
@@ -270,6 +272,246 @@ def test_bound_wkv_slots_budget_and_materialize_after_copy(heads, state_dtype) -
     source_state, copied_state = wkv.view(2 * batch, heads, 64, 64).chunk(2)
     assert torch.count_nonzero(source_state) == 0
     assert torch.all(copied_state == (3 * slot_values).unsqueeze(-1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
+@pytest.mark.parametrize("state_dtype", ["float32", "float16"])
+@torch.inference_mode()
+def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
+    device = torch.device("cuda")
+    config = _state_irwkv_config(state_dtype)
+    batch, width, heads, dim = 16, 5, 64, 64
+    config.model_config.hf_config.mtp_depth = width - 1
+    config.model_config.hf_config.num_attention_heads = heads
+    config.model_config.hf_config.hidden_size = heads * dim
+    config.scheduler_config.max_num_seqs = batch
+    config.device_config.device = device
+    layer = RwkvStateLayer(config, 1, "rwkv_state")
+    spec = layer.get_kv_cache_spec(config)
+    raw = torch.zeros(
+        (2 * batch, spec.page_size_bytes), dtype=torch.uint8, device=device
+    )
+    layer.bind_kv_cache(raw)
+    tmix, main, cmix = layer.get_layer_state(0)
+    scratch = layer._spec_scratch_handle
+    slots = torch.arange(batch, device=device, dtype=torch.int32)
+    ref = slots + batch
+    offsets = torch.arange(batch + 1, device=device, dtype=torch.int32)
+    verify_offsets = offsets * width
+    widths = (slots % width + 1).contiguous()
+    flash = _load_flashrwkv2()
+    recurrent = (
+        flash.infer_tmix_wkv7_recurrent_fp16_forward_varlen
+        if state_dtype == "float16"
+        else flash.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen
+    )
+    bias = torch.zeros(heads * dim, dtype=torch.bfloat16, device=device)
+    generator = torch.Generator(device=device).manual_seed(0)
+    inputs = (
+        torch.randn(
+            (6, batch * width, heads, dim),
+            device=device,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        * 0.1
+    )
+    layer._spec_wkv_cache[0].copy_(inputs[1:].flatten(2))
+    layer._spec_norm_tmix[0].copy_(inputs[1].flatten(1))
+    layer._spec_norm_cmix[0].copy_(inputs[2].flatten(1))
+    recurrent(
+        *inputs[:, ::width].contiguous().unbind(),
+        state=main,
+        cu_seqlens=offsets,
+        state_indices=slots,
+        decay_bias=bias,
+        max_seqlen=1,
+    )
+    main.copy_slots_(main, slots, ref)
+    ticket = flash.prepare_tmix_wkv7_recurrent_metadata(
+        verify_offsets,
+        slots,
+        state_pool_size=2 * batch,
+        token_capacity=batch * width,
+        sequence_capacity=batch,
+        max_seqlen_capacity=width,
+        num_active_tokens=verify_offsets[-1:],
+        num_active_sequences=offsets[-1:],
+    )
+    scratch.copy_slots_(main, slots, slots, validated_metadata=ticket)
+    recurrent(
+        *inputs.unbind(),
+        state=scratch,
+        cu_seqlens=verify_offsets,
+        state_indices=slots,
+        decay_bias=bias,
+        max_seqlen=width,
+        save=False,
+    )
+    layer.commit_spec(slots, widths, [bias])
+    for pos in range(width):
+        rows = torch.arange(batch, device=device)
+        rows = rows[rows % width >= pos]
+        packed = inputs.index_select(1, rows * width + pos)
+        recurrent(
+            *packed.unbind(),
+            state=main,
+            cu_seqlens=offsets[: rows.numel() + 1],
+            state_indices=ref[rows],
+            decay_bias=bias,
+            max_seqlen=1,
+        )
+    layer.materialize_state_slots(torch.cat((slots, ref)))
+    wkv = raw.flatten().view(layer.state_dtype)[-2 * batch * heads * dim**2 :]
+    assert torch.equal(*wkv.chunk(2))
+    last = (slots * width + widths - 1).long()
+    assert torch.equal(tmix[:batch], inputs[1, last].flatten(1))
+    assert torch.equal(cmix[:batch], inputs[2, last].flatten(1))
+
+
+def test_mtp_7b_workspace_budget(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "flashrwkv2", _fake_flashrwkv2())
+    config = _state_irwkv_config()
+    config.model_config.hf_config.mtp_depth = 4
+    config.model_config.hf_config.num_attention_heads = 64
+    config.model_config.hf_config.hidden_size = 4096
+    config.scheduler_config.max_num_seqs = 512
+    layer = RwkvStateLayer(config, 32, "rwkv_state")
+    layer.allocate_spec_workspace(torch.device("meta"))
+    workspace_bytes = layer._spec_scratch_handle.memory_layout["total_nbytes"] + sum(
+        tensor.nbytes
+        for tensor in (
+            layer._spec_wkv_cache,
+            layer._spec_norm_tmix,
+            layer._spec_norm_cmix,
+            layer._spec_commit,
+            layer._spec_rows,
+            layer._spec_positions,
+        )
+    )
+    one_logits_plane = 512 * 65536 * 4
+    assert workspace_bytes + one_logits_plane <= 5.2 * 2**30
+
+
+@pytest.mark.parametrize("limit", [None, "max_tokens", "budget", "model_len", "align"])
+def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    scheduler = create_scheduler(
+        max_num_seqs=2, max_num_batched_tokens=32, max_model_len=32
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=15, max_tokens=16)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            [request.request_id],
+            {request.request_id: 0},
+            [[7]],
+            spec_token_ids={request.request_id: [8, 9, 10, 11]},
+        ),
+    )
+    if limit == "max_tokens":
+        request.max_tokens = 3
+    elif limit == "budget":
+        scheduler.max_num_scheduled_tokens = 3
+    elif limit == "model_len":
+        scheduler.max_model_len = 18
+    elif limit == "align":
+        scheduler.need_mamba_block_aligned_split = True
+    verify = scheduler.schedule()
+    assert verify.spec_verify_req_ids == (
+        {request.request_id} if limit is None else set()
+    )
+    assert request.spec_verify == (limit is None)
+    assert verify.num_scheduled_tokens[request.request_id] == (
+        5 if limit is None else 1
+    )
+    if limit is None:
+        scheduler.update_from_output(
+            verify,
+            ModelRunnerOutput([request.request_id], {request.request_id: 0}, [[8, 12]]),
+        )
+        assert request.num_computed_tokens == 17
+        assert not request.spec_verify
+        request.spec_token_ids = [1, 2, 3, 4]
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, 0.0)
+    assert not request.spec_token_ids
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"temperature": 0.5},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5},
+        {"repetition_penalty": 1.1},
+        {"min_p": 0.1},
+        {"top_k": 2},
+        {"logprobs": 0},
+        {"prompt_logprobs": 0},
+        {"logprob_token_ids": [1]},
+    ],
+)
+def test_mtp_sampling_eligibility(kwargs) -> None:
+    from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_eligible
+
+    params = SamplingParams(temperature=0.0)
+    for name, value in kwargs.items():
+        setattr(params, name, value)
+    assert mtp_eligible(params, vocab_size=256) == (not kwargs)
+
+
+def test_mtp_mixed_batch_preserves_ordinary_sampling_rows() -> None:
+    from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from irwkv.v1.worker.gpu.rwkv_mtp_spec import RwkvMtpSpeculator
+    from irwkv.v1.worker.gpu.sample.output import SamplerOutput
+
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(3, 13, InputBuffers(3, 13, device))
+    batch.spec_verify_rows = np.array([0])
+    batch.query_start_loc.copy_(torch.tensor([0, 5, 6, 13]))
+    batch.logits_indices.copy_(torch.tensor([4, 5, 12]))
+    batch.num_scheduled_tokens = np.array([5, 1, 7], dtype=np.int32)
+    batch.prefill_len_np = np.array([1, 1, 12], dtype=np.int32)
+    batch.num_computed_prefill_tokens_np = np.array([1, 1, 0], dtype=np.int32)
+    batch.input_ids[1:5] = torch.tensor([1, 2, 0, 4])
+    hidden = torch.arange(13)[:, None]
+    committed = []
+    model = SimpleNamespace(
+        config=SimpleNamespace(mtp_depth=4),
+        model=SimpleNamespace(layers=[], start_layer=0, end_layer=0),
+        compute_logits=lambda x: torch.nn.functional.one_hot(x[:, 0] + 1, 16).float(),
+        get_rwkv_state_layer=lambda: SimpleNamespace(
+            commit_spec=lambda slots, prefixes, _: committed.append((slots, prefixes)),
+        ),
+        embed_for_mtp=None,
+    )
+    speculator = RwkvMtpSpeculator(model, 3, capture=False)
+
+    def sample(_, ordinary, grammar):
+        assert ordinary.req_ids == batch.req_ids[1:]
+        assert ordinary.num_scheduled_tokens.tolist() == [1, 7]
+        assert grammar is None
+        sampled = torch.tensor([1, 0], dtype=torch.int32)
+        rejected = torch.zeros_like(sampled)
+        result = SamplerOutput(torch.tensor([[6], [0]]), None, None, sampled, rejected)
+        return result, sampled, rejected
+
+    output, last = speculator.verify(
+        hidden, batch, torch.tensor([7]), sample, None, compute_nans=False
+    )
+    assert [(slots.tolist(), lens.tolist()) for slots, lens in committed] == [
+        ([7], [3])
+    ]
+    assert output.sampled_token_ids[0, :3].tolist() == [1, 2, 3]
+    assert output.sampled_token_ids[1, 0] == 6
+    assert output.num_sampled.tolist() == [3, 1, 0]
+    assert output.num_rejected.tolist() == [2, 0, 0]
+    assert last.tolist() == [2, 5, 12]
 
 
 def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
@@ -527,6 +769,7 @@ def test_align_state_advance_uses_execution_owned_token_counts() -> None:
     )
     model_state = object.__new__(RwkvModelState)
     model_state._align_mode = True
+    model_state.mtp_depth = 0
     model_state._block_size = 16
     model_state._state_block_columns = np.array([0, 0], dtype=np.int32)
     model_state._state_num_computed_tokens = np.array([15, 16], dtype=np.int64)
@@ -567,6 +810,7 @@ def test_align_state_advance_resets_new_request_destination() -> None:
     )
     model_state = object.__new__(RwkvModelState)
     model_state._align_mode = True
+    model_state.mtp_depth = 0
     model_state._block_size = 16
     model_state._state_block_columns = np.array([-1], dtype=np.int32)
     model_state._state_num_computed_tokens = np.array([0], dtype=np.int64)
@@ -718,6 +962,7 @@ def test_align_continuation_resumes_from_latest_committed_state(
 
 def _config() -> SimpleNamespace:
     model_config = SimpleNamespace(
+        model="test-rwkv",
         hf_config=SimpleNamespace(),
         dtype=torch.bfloat16,
         architecture="RwkvForCausalLM",
@@ -1158,6 +1403,7 @@ def test_lora_passes_raw_adapters_to_flashrwkv2(monkeypatch, rwkv_lora) -> None:
         state_indices=torch.tensor([0], dtype=torch.int32),
         max_seqlen=1,
         batch_size=1,
+        spec=None,
     )
     layer.linear_attn.process_weights_after_loading()
     layer.linear_attn(

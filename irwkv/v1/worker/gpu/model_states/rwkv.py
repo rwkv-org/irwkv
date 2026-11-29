@@ -470,10 +470,22 @@ class RwkvModelState(DefaultModelState):
         self._rwkv_group_id: int | None = None
         self._sampler: RwkvSampler | None = None
         self._model = model
+        self.mtp_depth = getattr(model.config, "mtp_depth", 0)
+        self.mtp_speculator = None
+        self._mtp_eligible_mask = np.zeros(self.max_num_reqs, dtype=bool)
+        self._mtp_verify_slots: torch.Tensor | None = None
+        self._align_verify_slots: tuple[np.ndarray, torch.Tensor] | None = None
+        self._align_commit_counts: tuple[np.ndarray, torch.Tensor] | None = None
         cudagraph_mode = irwkv_config.compilation_config.cudagraph_mode
         self._capture_sampling_graphs = bool(
             cudagraph_mode is not None and cudagraph_mode.has_full_cudagraphs()
         )
+        if self.mtp_depth:
+            from irwkv.v1.worker.gpu.rwkv_mtp_spec import RwkvMtpSpeculator
+
+            self.mtp_speculator = RwkvMtpSpeculator(
+                model, self.max_num_reqs, self._capture_sampling_graphs
+            )
 
     def custom_sampler(self, sampler: Any) -> Any:
         self._sampler = RwkvSampler(
@@ -502,6 +514,14 @@ class RwkvModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+        if self.mtp_speculator is not None:
+            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_eligible
+
+            self._apply_align_commit_counts()
+            params = new_req_data.sampling_params
+            self._mtp_eligible_mask[req_index] = params is not None and mtp_eligible(
+                params, self._model.config.vocab_size
+            )
         if self._sampler is not None:
             self._sampler.stage_request(req_index, new_req_data.req_id)
         self._state_block_columns[req_index] = (
@@ -544,6 +564,67 @@ class RwkvModelState(DefaultModelState):
             return torch.as_tensor(coordinates, dtype=torch.int64)
         return async_tensor_h2d(coordinates, dtype=torch.int64, device=self.device)
 
+    def prepare_attn(self, input_batch, *args, **kwargs):
+        result = super().prepare_attn(input_batch, *args, **kwargs)
+        if input_batch.spec_verify_rows is None:
+            return result
+
+        from irwkv.v1.attention.backends.rwkv_attn import RwkvSpecMetadata
+
+        metadata = result[self._state_layer.prefix]
+        rows = input_batch.spec_verify_rows
+        starts = input_batch.query_start_loc_np[rows]
+        width = self.mtp_depth + 1
+        tokens = (starts[:, None] + np.arange(width)).reshape(-1)
+        mask = np.ones(input_batch.num_reqs, dtype=bool)
+        mask[rows] = False
+        metadata.spec = RwkvSpecMetadata(
+            self._stage_state_coordinates(tokens)[0],
+            self._stage_state_coordinates(np.flatnonzero(mask))[0],
+        )
+        self._mtp_verify_slots = metadata.state_indices.index_select(
+            0, self._stage_state_coordinates(rows)[0]
+        )
+        if not metadata.is_live:
+            metadata.num_active_tokens = metadata.cu_seqlens[-1:]
+            metadata.num_active_sequences = metadata.state_indices.new_full(
+                (1,), metadata.batch_size
+            )
+            metadata.validated_metadata = None
+        return result
+
+    def verify_mtp(self, hidden_states, input_batch, sample, grammar_output):
+        assert self.mtp_speculator is not None and self._sampler is not None
+        assert self._mtp_verify_slots is not None
+        return self.mtp_speculator.verify(
+            hidden_states,
+            input_batch,
+            self._mtp_verify_slots,
+            sample,
+            grammar_output,
+            compute_nans=self._sampler.compute_nans,
+        )
+
+    def draft_mtp(self, hidden_states, batch, sampled, last):
+        assert self.mtp_speculator is not None and self._sampler is not None
+        slots = batch.idx_mapping_np
+        finishes_prefill = (
+            batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens
+            >= batch.prefill_len_np
+        )
+        eligible = (
+            finishes_prefill
+            & self._mtp_eligible_mask[slots]
+            & ~self._sampler.needs_logits_processing[slots]
+        )
+        rows_np = np.flatnonzero(eligible)
+        if not rows_np.size:
+            return None
+        rows = self._stage_state_coordinates(rows_np)[0]
+        tokens = sampled.sampled_token_ids[rows, sampled.num_sampled[rows].long() - 1]
+        drafts = self.mtp_speculator.draft(hidden_states[last[rows]], tokens)
+        return [batch.req_ids[row] for row in rows_np], batch.idx_mapping[rows], drafts
+
     def preprocess_state(
         self,
         input_batch: InputBatch,
@@ -556,6 +637,14 @@ class RwkvModelState(DefaultModelState):
 
         num_reqs = input_batch.num_reqs
         req_indices = input_batch.idx_mapping_np[:num_reqs]
+        if self.mtp_depth:
+            self._apply_align_commit_counts()
+            if (verify_rows := input_batch.spec_verify_rows) is not None:
+                slots = req_indices[verify_rows]
+                self._align_verify_slots = (
+                    slots,
+                    self._stage_state_coordinates(slots)[0],
+                )
         computed = self._state_num_computed_tokens[req_indices]
         query_lens = input_batch.num_scheduled_tokens[:num_reqs]
         old_columns = self._state_block_columns[req_indices]
@@ -584,3 +673,24 @@ class RwkvModelState(DefaultModelState):
         self._state_block_columns[req_indices] = new_columns
         self._state_num_computed_tokens[req_indices] = computed + query_lens
         del num_computed_tokens
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        if self._align_verify_slots is None:
+            return
+        assert num_computed_tokens is not None
+        slots, device_slots = self._align_verify_slots
+        # AsyncOutput fences this copy before synchronous MTP schedules again.
+        counts = num_computed_tokens[device_slots].to("cpu", non_blocking=True)
+        self._align_commit_counts = (slots, counts)
+        self._align_verify_slots = None
+
+    def _apply_align_commit_counts(self) -> None:
+        if self._align_commit_counts is not None:
+            slots, counts = self._align_commit_counts
+            self._state_num_computed_tokens[slots] = counts.numpy()
+            self._align_commit_counts = None
