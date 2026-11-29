@@ -1210,6 +1210,36 @@ def _single_rank(monkeypatch, default_irwkv_config):
     monkeypatch.setattr("irwkv.distributed.parallel_state._PP", group)
 
 
+@pytest.mark.usefixtures("_single_rank")
+@torch.inference_mode()
+def test_mtp_loads_hf_checkpoint_with_shared_base_weights() -> None:
+    from flashrwkv2.mtp import DraftLoop
+    from transformers.models.rwkv.modeling_rwkv import RwkvMTP
+
+    config = _tiny_model_irwkv_config(None)
+    hf_config = config.model_config.hf_config
+    hf_config.mtp_depth = 4
+    hf_config.mtp_norm_epsilon = 1e-5
+    pretrained_mtp = RwkvMTP(hf_config.hidden_size, 32, hf_config.mtp_norm_epsilon)
+    model = RwkvForCausalLM(irwkv_config=config)
+    embedding = model.model.embed_tokens.weight
+    checkpoint_embedding = torch.ones_like(embedding)
+    weights = [("model.embed_tokens.weight", checkpoint_embedding)]
+    weights.extend(
+        (f"mtp.{name}", t) for name, t in pretrained_mtp.state_dict().items()
+    )
+    model.load_weights(weights)
+    model.process_weights_after_loading()
+
+    assert isinstance(model.draft_loop, DraftLoop)
+    assert model.draft_loop.depth == hf_config.mtp_depth
+    assert model.draft_loop.lm_head.data_ptr() == model.lm_head.weight.data_ptr()
+    assert model.model.embed_tokens.weight.data_ptr() == embedding.data_ptr()
+    assert torch.equal(
+        model.embed_for_mtp(torch.tensor([1, 2])), checkpoint_embedding[1:3]
+    )
+
+
 def test_config_accepts_rwkv_lora() -> None:
     irwkv_config = _config()
     irwkv_config.model_config.hf_config.rwkv_lora = dict(_LORA)
