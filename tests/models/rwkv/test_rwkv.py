@@ -909,6 +909,7 @@ def test_align_state_transfer_bounds_workspace_with_overlapping_slots() -> None:
     model_state = object.__new__(RwkvModelState)
     model_state.device = device
     model_state._align_mode = True
+    model_state.mtp_depth = 0
     model_state._block_size = 16
     model_state._state_block_columns = np.zeros(slots, dtype=np.int32)
     model_state._state_num_computed_tokens = np.full(slots, 16, dtype=np.int64)
