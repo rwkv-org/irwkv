@@ -1110,8 +1110,14 @@ def test_config_clamps_mtp_sidecar_depth_and_batch_cap(tmp_path, monkeypatch) ->
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "2")
+    monkeypatch.delenv("IRWKV_RWKV_MTP_DEPTH", raising=False)
     monkeypatch.delenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", raising=False)
+    RwkvForCausalLMConfig.verify_and_update_config(model_config)
+    assert model_config.model_config.hf_config.mtp_depth == 0
+    assert model_config.model_config.hf_config.mtp_max_batch_size == 0
+    assert model_config.scheduler_config.async_scheduling is None
+
+    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "2")
     RwkvForCausalLMConfig.verify_and_update_config(model_config)
     assert model_config.model_config.hf_config.mtp_depth == 2
     assert model_config.model_config.hf_config.mtp_max_batch_size == 16

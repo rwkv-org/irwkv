@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     IRWKV_BATCH_INVARIANT: bool = False
     IRWKV_TRITON_USE_TD: bool | None = None
     IRWKV_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
-    IRWKV_RWKV_MTP_DEPTH: int | None = None
+    IRWKV_RWKV_MTP_DEPTH: int = 0
     IRWKV_RWKV_MTP_MAX_BATCH_SIZE: int | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -591,9 +591,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "IRWKV_GPU_SYNC_CHECK": env_with_choices(
         "IRWKV_GPU_SYNC_CHECK", None, ["warn", "error"]
     ),
-    "IRWKV_RWKV_MTP_DEPTH": lambda: (
-        int(depth) if (depth := os.getenv("IRWKV_RWKV_MTP_DEPTH")) is not None else None
-    ),
+    "IRWKV_RWKV_MTP_DEPTH": lambda: int(os.getenv("IRWKV_RWKV_MTP_DEPTH", "0")),
     "IRWKV_RWKV_MTP_MAX_BATCH_SIZE": lambda: (
         int(size)
         if (size := os.getenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE")) is not None

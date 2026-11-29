@@ -95,7 +95,7 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
         available_depth = getattr(config, "mtp_depth", 0)
         requested_depth = envs.IRWKV_RWKV_MTP_DEPTH
         requested_max_batch = envs.IRWKV_RWKV_MTP_MAX_BATCH_SIZE
-        if requested_depth is not None and requested_depth < 0:
+        if requested_depth < 0:
             raise ValueError("IRWKV_RWKV_MTP_DEPTH must be nonnegative")
         if requested_max_batch is not None and requested_max_batch <= 0:
             raise ValueError("IRWKV_RWKV_MTP_MAX_BATCH_SIZE must be positive")
@@ -128,24 +128,18 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
                     "RWKV LightMTP sidecar depth and width must be positive"
                 )
             config.irwkv_mtp_sidecar = str(weights)
-        if requested_depth and not available_depth:
+        if not available_depth:
             raise ValueError(
                 "IRWKV_RWKV_MTP_DEPTH requires a checkpoint with MTP weights "
                 "or a local LightMTP sidecar."
             )
-        config.mtp_depth = (
-            available_depth
-            if requested_depth is None
-            else min(available_depth, requested_depth)
-        )
+        config.mtp_depth = min(available_depth, requested_depth)
         max_batch = (
             RwkvForCausalLMConfig.DEFAULT_MTP_MAX_BATCH_SIZE
             if requested_max_batch is None
             else requested_max_batch
         )
-        config.mtp_max_batch_size = (
-            min(max_num_seqs, max_batch) if config.mtp_depth else 0
-        )
+        config.mtp_max_batch_size = min(max_num_seqs, max_batch)
 
     @staticmethod
     def verify_lora_config(lora: object) -> None:

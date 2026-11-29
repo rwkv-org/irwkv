@@ -44,16 +44,18 @@ RWKV serving defaults to BF16 weights, token activations, and shift states, **FP
 
 ### LightMTP speculative decoding
 
-LightMTP uses the checkpoint's `mtp_depth` and `mtp.*` weights, or a local
-`mtp_config.json` and `mtp.safetensors` sidecar. Set `IRWKV_RWKV_MTP_DEPTH=0`
-to disable it. A positive override caps the checkpoint's depth.
-`IRWKV_RWKV_MTP_MAX_BATCH_SIZE` (default `16`) caps the active request batch
-size that allocates speculative workspace and drafts tokens so high-concurrency
-serving stays compute-bound without extra VRAM or verify overhead. LightMTP
-requires one pipeline stage and uses synchronous scheduling. Eligible greedy
-requests draft once active prefills finish, and can verify alongside ordinary
-sampling requests. Mixing penalties, logprobs, or structured output into a batch
-affects only the eligibility of the request that uses them.
+LightMTP is disabled by default (`IRWKV_RWKV_MTP_DEPTH=0`) so high-concurrency
+serving retains asynchronous scheduling and folded embedding normalization. Set
+`IRWKV_RWKV_MTP_DEPTH=<N>` to opt in using the checkpoint's `mtp_depth` and
+`mtp.*` weights, or a local `mtp_config.json` and `mtp.safetensors` sidecar
+(capped at the checkpoint's depth). `IRWKV_RWKV_MTP_MAX_BATCH_SIZE` (default
+`16`) caps the active request batch size that allocates speculative workspace
+and drafts tokens so high-concurrency serving stays compute-bound without extra
+VRAM or verify overhead. LightMTP requires one pipeline stage and uses
+synchronous scheduling. Eligible greedy requests draft once active prefills
+finish, and can verify alongside ordinary sampling requests. Mixing penalties,
+logprobs, or structured output into a batch affects only the eligibility of the
+request that uses them.
 
 The verifier shares a single recurrent scratch layer and retains BF16 inputs
 for the WKV and shift updates. Each commit advances the request by its
@@ -150,7 +152,7 @@ The canonical artifact chat template emits `**Tool Call:**` followed by a fenced
 | `IRWKV_CHAT_TEMPLATE_FUEL` | `500000` | MiniJinja template execution fuel limit validated by the Rust frontend |
 | `IRWKV_ALLOW_RUNTIME_LORA_UPDATING` | `0` | Set to `1` to expose `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` (requires `--api-server-count 1`) |
 | `IRWKV_RELOAD_MODE` | `layerwise` | Online weight reload strategy: `layerwise` (default) or `direct` |
-| `IRWKV_RWKV_MTP_DEPTH` | Checkpoint default | Override RWKV LightMTP speculation depth (`0` disables LightMTP) |
+| `IRWKV_RWKV_MTP_DEPTH` | `0` | RWKV LightMTP speculation depth (`0` disables LightMTP; positive values opt in and cap checkpoint depth) |
 | `IRWKV_RWKV_MTP_MAX_BATCH_SIZE` | `16` | Maximum active batch size for RWKV LightMTP drafting and scratch workspace |
 | `IRWKV_SERVER_DEV_MODE` | `0` | Enables internal/RL dev endpoints; **never enable in public production** (see [Security Guide](../usage/security.md)) |
 
