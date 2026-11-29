@@ -27,7 +27,6 @@ from irwkv.model_executor.model_loader.reload.direct import record_checkpoint_la
 from irwkv.model_executor.model_loader.reload.lifecycle import abort_reload
 from irwkv.model_executor.models.config import RwkvForCausalLMConfig
 from irwkv.model_executor.models.rwkv import (
-    RwkvFeedForward,
     RwkvForCausalLM,
     RwkvModel,
     RwkvStateLayer,
@@ -276,26 +275,27 @@ def test_bound_wkv_slots_budget_and_materialize_after_copy(heads, state_dtype) -
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
 @pytest.mark.parametrize("state_dtype", ["float32", "float16"])
+@pytest.mark.parametrize("graphed", [False, True])
 @torch.inference_mode()
-def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
+def test_mtp_wkv_commit_matches_single_token_state(state_dtype, graphed) -> None:
     device = torch.device("cuda")
     config = _state_irwkv_config(state_dtype)
-    batch, width, heads, dim = 16, 5, 64, 64
+    batch, capacity, width, heads, dim = 12, 16, 5, 64, 64
     config.model_config.hf_config.mtp_depth = width - 1
     config.model_config.hf_config.num_attention_heads = heads
     config.model_config.hf_config.hidden_size = heads * dim
-    config.scheduler_config.max_num_seqs = batch
+    config.scheduler_config.max_num_seqs = capacity
     config.device_config.device = device
     layer = RwkvStateLayer(config, 1, "rwkv_state")
     spec = layer.get_kv_cache_spec(config)
     raw = torch.zeros(
-        (2 * batch, spec.page_size_bytes), dtype=torch.uint8, device=device
+        (2 * capacity, spec.page_size_bytes), dtype=torch.uint8, device=device
     )
     layer.bind_kv_cache(raw)
     tmix, main, cmix = layer.get_layer_state(0)
     scratch = layer._spec_scratch_handle
     slots = torch.arange(batch, device=device, dtype=torch.int32)
-    ref = slots + batch
+    ref = slots + capacity
     offsets = torch.arange(batch + 1, device=device, dtype=torch.int32)
     verify_offsets = offsets * width
     widths = (slots % width + 1).contiguous()
@@ -316,9 +316,9 @@ def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
         )
         * 0.1
     )
-    layer._spec_wkv_cache[0].copy_(inputs[1:].flatten(2))
-    layer._spec_norm_tmix[0].copy_(inputs[1].flatten(1))
-    layer._spec_norm_cmix[0].copy_(inputs[2].flatten(1))
+    layer._spec_wkv_cache[0, :, : batch * width].copy_(inputs[1:].flatten(2))
+    layer._spec_norm_tmix[0, : batch * width].copy_(inputs[1].flatten(1))
+    layer._spec_norm_cmix[0, : batch * width].copy_(inputs[2].flatten(1))
     for state_indices in (slots, ref):
         recurrent(
             *inputs[:, ::width].contiguous().unbind(),
@@ -331,7 +331,7 @@ def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
     ticket = flash.prepare_tmix_wkv7_recurrent_metadata(
         verify_offsets,
         slots,
-        state_pool_size=2 * batch,
+        state_pool_size=2 * capacity,
         token_capacity=batch * width,
         sequence_capacity=batch,
         max_seqlen_capacity=width,
@@ -348,6 +348,8 @@ def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
         max_seqlen=width,
         save=False,
     )
+    if graphed:
+        layer.capture_spec_commit_graphs([capacity], [bias])
     layer.commit_spec(slots, widths, [bias])
     for pos in range(width):
         rows = torch.arange(batch, device=device)
@@ -362,17 +364,24 @@ def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
             max_seqlen=1,
         )
     layer.materialize_state_slots(torch.cat((slots, ref)))
-    wkv = raw.flatten().view(layer.state_dtype)[-2 * batch * heads * dim**2 :]
-    assert torch.equal(*wkv.chunk(2))
+    wkv = (
+        raw.flatten()
+        .view(layer.state_dtype)[-2 * capacity * heads * dim**2 :]
+        .view(2 * capacity, heads, dim, dim)
+    )
+    assert torch.equal(wkv[:batch], wkv[capacity : capacity + batch])
+    assert torch.count_nonzero(wkv[batch:capacity]) == 0
     last = (slots * width + widths - 1).long()
     assert torch.equal(tmix[:batch], inputs[1, last].flatten(1))
     assert torch.equal(cmix[:batch], inputs[2, last].flatten(1))
 
 
-def test_mtp_7b_workspace_budget(monkeypatch) -> None:
+@pytest.mark.parametrize(("max_batch", "budget_gib"), [(16, 0.35), (512, 5.2)])
+def test_mtp_7b_workspace_budget(monkeypatch, max_batch, budget_gib) -> None:
     monkeypatch.setitem(sys.modules, "flashrwkv2", _fake_flashrwkv2())
     config = _state_irwkv_config()
     config.model_config.hf_config.mtp_depth = 4
+    config.model_config.hf_config.mtp_max_batch_size = max_batch
     config.model_config.hf_config.num_attention_heads = 64
     config.model_config.hf_config.hidden_size = 4096
     config.scheduler_config.max_num_seqs = 512
@@ -389,12 +398,12 @@ def test_mtp_7b_workspace_budget(monkeypatch) -> None:
             layer._spec_positions,
         )
     )
-    one_logits_plane = 512 * 65536 * 4
-    assert workspace_bytes + one_logits_plane <= 5.2 * 2**30
+    one_logits_plane = min(max_batch * 5, 512) * 65536 * 4
+    assert workspace_bytes + one_logits_plane <= budget_gib * 2**30
 
 
 @pytest.mark.parametrize(
-    "limit", [None, "max_tokens", "budget", "model_len", "align", "replay"]
+    "limit", [None, "max_tokens", "budget", "model_len", "align", "replay", "max_batch"]
 )
 def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
     from tests.v1.core.utils import create_requests, create_scheduler
@@ -424,6 +433,11 @@ def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
         scheduler.need_mamba_block_aligned_split = True
     elif limit == "replay":
         request.num_computed_tokens = request.num_tokens - 5
+    elif limit == "max_batch":
+        scheduler.mtp_max_batch_size = 1
+        (extra,) = create_requests(num_requests=1, num_tokens=4, max_tokens=8)
+        extra.request_id = "extra"
+        scheduler.add_request(extra)
     verify = scheduler.schedule()
     assert verify.spec_verify_req_ids == (
         {request.request_id} if limit is None else set()
@@ -569,7 +583,9 @@ def test_mtp_dispatch_pads_to_the_next_verify_graph(monkeypatch) -> None:
         decode_query_len=1,
         requires_max_query_len=True,
         spec_decode_query_len=5,
+        spec_decode_max_reqs=4,
     )
+    assert [desc.num_reqs for desc in manager._spec_capture_descs] == [1, 2, 4]
     manager._graphs_captured = True
     verify, _ = dispatch_cg_and_sync_dp(
         manager, 3, 15, 5, 1, 0, max_query_len=5, spec_verify=True
@@ -729,17 +745,6 @@ def test_live_metadata_prepares_and_retains_each_capture_ticket(monkeypatch) -> 
     assert state_layer._live_graph_tickets[2] is next_capture_ticket
 
 
-@pytest.mark.usefixtures("_single_rank")
-def test_feed_forward_loads_value_weight_for_provider() -> None:
-    config = SimpleNamespace(hidden_size=2, intermediate_size=8, rwkv_lora=None)
-    feed_forward = RwkvFeedForward(config, prefix="model.layers.0.mlp")
-    checkpoint_weight = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
-    param = feed_forward.value.weight
-    param.weight_loader(param, checkpoint_weight)
-
-    assert torch.equal(param, checkpoint_weight.T.contiguous())
-
-
 @pytest.mark.parametrize("fold_embedding_norm", [True, False])
 def test_model_folds_embedding_norm_after_loading(monkeypatch, fold_embedding_norm):
     module: Any = _fake_flashrwkv2()
@@ -834,7 +839,7 @@ def test_tensorized_embedding_norm_state(
     )
 
 
-def test_align_state_advance_uses_execution_owned_token_counts() -> None:
+def test_align_state_advance_resets_and_copies_by_execution_count() -> None:
     copies: list[tuple[torch.Tensor, torch.Tensor]] = []
     resets: list[torch.Tensor] = []
     state_layer = SimpleNamespace(
@@ -848,60 +853,19 @@ def test_align_state_advance_uses_execution_owned_token_counts() -> None:
     model_state._align_mode = True
     model_state.mtp_depth = 0
     model_state._block_size = 16
-    model_state._state_block_columns = np.array([0, 0], dtype=np.int32)
-    model_state._state_num_computed_tokens = np.array([15, 16], dtype=np.int64)
+    model_state._state_block_columns = np.array([-1, 0, 0], dtype=np.int32)
+    model_state._state_num_computed_tokens = np.array([0, 15, 16], dtype=np.int64)
     model_state._state_layer = state_layer
     model_state._rwkv_group_id = 0
     model_state.device = torch.device("cpu")
 
     input_batch = SimpleNamespace(
-        num_reqs=2,
-        idx_mapping_np=np.array([0, 1]),
-        num_computed_tokens_np=np.array([31, 32], dtype=np.int32),
-        num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
+        num_reqs=3,
+        idx_mapping_np=np.array([0, 1, 2]),
+        num_computed_tokens_np=np.array([0, 31, 32], dtype=np.int32),
+        num_scheduled_tokens=np.array([32, 1, 1], dtype=np.int32),
     )
-    block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
-    model_state.preprocess_state(
-        input_batch,
-        (block_table,),
-        SimpleNamespace(kv_cache_groups=[]),
-        torch.empty(0),
-    )
-
-    assert len(copies) == 1
-    assert not resets
-    assert torch.equal(copies[0][0], torch.tensor([3], dtype=torch.int32))
-    assert torch.equal(copies[0][1], torch.tensor([4], dtype=torch.int32))
-    assert np.array_equal(
-        model_state._state_block_columns, np.array([0, 1], dtype=np.int32)
-    )
-    assert np.array_equal(model_state._state_num_computed_tokens, np.array([16, 17]))
-
-
-def test_align_state_advance_resets_new_request_destination() -> None:
-    resets: list[torch.Tensor] = []
-    state_layer = SimpleNamespace(
-        prefix="model.layers.0.rwkv_state",
-        copy_state_slots=lambda source, destination: None,
-        reset_state_slots=lambda slots: resets.append(slots.clone()),
-    )
-    model_state = object.__new__(RwkvModelState)
-    model_state._align_mode = True
-    model_state.mtp_depth = 0
-    model_state._block_size = 16
-    model_state._state_block_columns = np.array([-1], dtype=np.int32)
-    model_state._state_num_computed_tokens = np.array([0], dtype=np.int64)
-    model_state._state_layer = state_layer
-    model_state._rwkv_group_id = 0
-    model_state.device = torch.device("cpu")
-
-    input_batch = SimpleNamespace(
-        num_reqs=1,
-        idx_mapping_np=np.array([0]),
-        num_computed_tokens_np=np.array([0], dtype=np.int32),
-        num_scheduled_tokens=np.array([32], dtype=np.int32),
-    )
-    block_table = torch.tensor([[7, 9]], dtype=torch.int32)
+    block_table = torch.tensor([[7, 9], [1, 2], [3, 4]], dtype=torch.int32)
     model_state.preprocess_state(
         input_batch,
         (block_table,),
@@ -911,8 +875,13 @@ def test_align_state_advance_resets_new_request_destination() -> None:
 
     assert len(resets) == 1
     assert torch.equal(resets[0], torch.tensor([9], dtype=torch.int32))
-    assert np.array_equal(model_state._state_block_columns, np.array([1]))
-    assert np.array_equal(model_state._state_num_computed_tokens, np.array([32]))
+    assert len(copies) == 1
+    assert torch.equal(copies[0][0], torch.tensor([3], dtype=torch.int32))
+    assert torch.equal(copies[0][1], torch.tensor([4], dtype=torch.int32))
+    assert np.array_equal(model_state._state_block_columns, np.array([1, 0, 1]))
+    assert np.array_equal(
+        model_state._state_num_computed_tokens, np.array([32, 16, 17])
+    )
 
 
 def test_mtp_align_state_uses_the_committed_frontier() -> None:
@@ -1124,9 +1093,7 @@ def test_config_uses_bf16_shift_fp16_wkv_and_full_graph_defaults() -> None:
     assert 8192 in irwkv_config.compilation_config.cudagraph_capture_sizes
 
 
-def test_config_clamps_mtp_sidecar_depth_and_keeps_batch_capacity(
-    tmp_path, monkeypatch
-) -> None:
+def test_config_clamps_mtp_sidecar_depth_and_batch_cap(tmp_path, monkeypatch) -> None:
     model_config = _config()
     model_config.model_config.model = str(tmp_path)
     model_config.model_config.hf_config.hidden_size = 128
@@ -1144,17 +1111,33 @@ def test_config_clamps_mtp_sidecar_depth_and_keeps_batch_capacity(
         encoding="utf-8",
     )
     monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "2")
+    monkeypatch.delenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", raising=False)
     RwkvForCausalLMConfig.verify_and_update_config(model_config)
     assert model_config.model_config.hf_config.mtp_depth == 2
+    assert model_config.model_config.hf_config.mtp_max_batch_size == 16
     assert model_config.scheduler_config.async_scheduling is False
     assert model_config.scheduler_config.max_num_seqs == 512
 
+    monkeypatch.setenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", "64")
+    RwkvForCausalLMConfig.verify_and_update_config(model_config)
+    assert model_config.model_config.hf_config.mtp_max_batch_size == 64
 
-def test_config_rejects_explicit_mtp_without_weights(tmp_path, monkeypatch) -> None:
+
+@pytest.mark.parametrize(
+    ("env", "value", "message"),
+    [
+        ("IRWKV_RWKV_MTP_DEPTH", "4", "requires a checkpoint with MTP weights"),
+        ("IRWKV_RWKV_MTP_DEPTH", "-1", "must be nonnegative"),
+        ("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", "0", "must be positive"),
+    ],
+)
+def test_config_rejects_invalid_mtp_overrides(
+    tmp_path, monkeypatch, env, value, message
+):
     config = _config()
     config.model_config.model = str(tmp_path)
-    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "4")
-    with pytest.raises(ValueError, match="requires a checkpoint with MTP weights"):
+    monkeypatch.setenv(env, value)
+    with pytest.raises(ValueError, match=message):
         RwkvForCausalLMConfig.verify_and_update_config(config)
 
 
@@ -1356,6 +1339,7 @@ def test_mtp_llm_matches_single_token_decode(
             max_model_len=128,
             max_num_batched_tokens=32,
             max_num_seqs=4,
+            gpu_memory_utilization=0.2,
             kv_cache_memory_bytes=16 * 2**20,
             skip_tokenizer_init=True,
             enable_prefix_caching=align,
@@ -1707,86 +1691,64 @@ def test_lora_passes_raw_adapters_to_flashrwkv2(monkeypatch, rwkv_lora) -> None:
     }
 
 
-def test_config_accepts_pipeline_parallel_size_two() -> None:
+def test_config_preserves_explicit_runtime_overrides() -> None:
     irwkv_config = _config()
     irwkv_config.parallel_config.pipeline_parallel_size = 2
+    irwkv_config.scheduler_config.async_scheduling = True
+    irwkv_config.compilation_config.cudagraph_capture_sizes = [1, 32, 96]
     RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
     assert irwkv_config.parallel_config.pipeline_parallel_size == 2
-
-
-def test_config_uses_eager_cuda_graph_mode_for_diagnostics() -> None:
-    irwkv_config = _config()
-    irwkv_config.model_config.enforce_eager = True
-    RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-    assert irwkv_config.compilation_config.mode == CompilationMode.NONE
-    assert irwkv_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-
-
-def test_config_rejects_tensor_parallelism() -> None:
-    irwkv_config = _config()
-    irwkv_config.parallel_config.tensor_parallel_size = 2
-    try:
-        RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-    except ValueError as error:
-        assert "tensor parallelism" in str(error)
-    else:
-        raise AssertionError("tensor parallelism must be rejected")
-
-
-def test_config_rejects_non_fp32_head_output() -> None:
-    irwkv_config = _config()
-    irwkv_config.model_config.hf_config.head_dtype = "model"
-    try:
-        RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-    except ValueError as error:
-        assert "float32 lm_head output" in str(error)
-    else:
-        raise AssertionError("RWKV must produce float32 logits directly")
-
-
-def test_config_preserves_explicit_cudagraph_sizes() -> None:
-    irwkv_config = _config()
-    irwkv_config.compilation_config.cudagraph_capture_sizes = [1, 32, 96]
-
-    RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-
+    assert irwkv_config.scheduler_config.async_scheduling
     assert irwkv_config.compilation_config.max_cudagraph_capture_size is None
     assert irwkv_config.compilation_config.cudagraph_capture_sizes == [1, 32, 96]
 
-
-def test_config_rejects_unsupported_rapid_sampling_modes() -> None:
-    for field, value, message in (
-        ("logprobs_mode", "processed_logprobs", "raw logprobs"),
-        ("return_sampling_mask", True, "sampling masks"),
-        ("enable_trace_replay", True, "trace replay"),
-    ):
-        irwkv_config = _config()
-        setattr(irwkv_config.model_config, field, value)
-        try:
-            RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-        except ValueError as error:
-            assert message in str(error)
-        else:
-            raise AssertionError(f"{field} must be rejected")
+    eager_config = _config()
+    eager_config.model_config.enforce_eager = True
+    RwkvForCausalLMConfig.verify_and_update_config(eager_config)
+    assert eager_config.compilation_config.mode == CompilationMode.NONE
+    assert eager_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
 
 
-def test_sampling_params_verify_rejects_unsupported_rwkv_controls() -> None:
-    for model_type, sampling_params, message in (
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("parallel_config", "tensor_parallel_size", 2, "tensor parallelism"),
+        ("hf_config", "head_dtype", "model", "float32 lm_head output"),
+        ("model_config", "logprobs_mode", "processed_logprobs", "raw logprobs"),
+        ("model_config", "return_sampling_mask", True, "sampling masks"),
+        ("model_config", "enable_trace_replay", True, "trace replay"),
+    ],
+)
+def test_config_rejects_unsupported_modes(section, field, value, message) -> None:
+    irwkv_config = _config()
+    target = (
+        irwkv_config.model_config.hf_config
+        if section == "hf_config"
+        else getattr(irwkv_config, section)
+    )
+    setattr(target, field, value)
+    with pytest.raises(ValueError, match=message):
+        RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "sampling_params", "message"),
+    [
         ("rwkv", SamplingParams(repetition_penalty=1.1), "repetition_penalty"),
         ("qwen2", SamplingParams(penalty_decay=0.9), "penalty_decay"),
-    ):
-        model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type=model_type),
-            max_logprobs=20,
-            get_vocab_size=lambda: 64,
-            logits_processors=None,
-        )
-        try:
-            sampling_params.verify(model_config, None, None)
-        except IRWKVValidationError as error:
-            assert message in str(error)
-        else:
-            raise AssertionError(f"{message} must be rejected")
+    ],
+)
+def test_sampling_params_verify_rejects_unsupported_rwkv_controls(
+    model_type, sampling_params, message
+) -> None:
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type=model_type),
+        max_logprobs=20,
+        get_vocab_size=lambda: 64,
+        logits_processors=None,
+    )
+    with pytest.raises(IRWKVValidationError, match=message):
+        sampling_params.verify(model_config, None, None)
 
 
 @pytest.mark.parametrize(
@@ -2128,13 +2090,6 @@ def test_rapid_sampler_min_p_preserves_raw_logits(mixed_prefill) -> None:
     assert torch.equal(sampled, torch.tensor([1, 0 if mixed_prefill else 1]))
     torch.testing.assert_close(logits, raw, equal_nan=True)
     torch.testing.assert_close(returned, raw, equal_nan=True)
-
-
-def test_config_accepts_async_scheduling() -> None:
-    irwkv_config = _config()
-    irwkv_config.scheduler_config.async_scheduling = True
-    RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
-    assert irwkv_config.scheduler_config.async_scheduling
 
 
 @pytest.mark.skipif(

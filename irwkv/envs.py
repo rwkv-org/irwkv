@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     IRWKV_TRITON_USE_TD: bool | None = None
     IRWKV_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     IRWKV_RWKV_MTP_DEPTH: int | None = None
+    IRWKV_RWKV_MTP_MAX_BATCH_SIZE: int | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
     IRWKV_BUILD_COMMIT: str = "unknown"
@@ -592,6 +593,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "IRWKV_RWKV_MTP_DEPTH": lambda: (
         int(depth) if (depth := os.getenv("IRWKV_RWKV_MTP_DEPTH")) is not None else None
+    ),
+    "IRWKV_RWKV_MTP_MAX_BATCH_SIZE": lambda: (
+        int(size)
+        if (size := os.getenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE")) is not None
+        else None
     ),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs

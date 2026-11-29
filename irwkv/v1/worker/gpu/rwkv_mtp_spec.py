@@ -48,12 +48,20 @@ class RwkvMtpSpeculator:
         self._embed = model.embed_for_mtp
         self._capacities = mtp_batch_capacities(max_num_reqs)
         self._captured_loop = None
+        inner = model.model
+        self._decay_biases = tuple(
+            layer.linear_attn.w0
+            for layer in islice(inner.layers, inner.start_layer, inner.end_layer)
+        )
 
     def capture_draft_graphs(self) -> None:
         loop = self.model.draft_loop
         if self.capture and self._captured_loop is not loop:
             for capacity in self._capacities:
                 loop.capture(self._embed, capacity)
+            self.model.get_rwkv_state_layer().capture_spec_commit_graphs(
+                self._capacities, self._decay_biases
+            )
             self._captured_loop = loop
 
     def verify(
@@ -74,38 +82,28 @@ class RwkvMtpSpeculator:
         offsets = torch.arange(width, device=device)
         indices = batch.query_start_loc[rows, None] + offsets
         candidates = batch.input_ids[indices[:, 1:]]
-        predictions = torch.empty(
-            (width, rows.numel()), dtype=torch.int64, device=device
-        )
+        flat_indices = indices.reshape(-1)
+        total = flat_indices.numel()
+        predictions = torch.empty(total, dtype=torch.int64, device=device)
         nan_counts = torch.empty_like(predictions) if compute_nans else None
-        # Project each position across requests, as in ordinary one-token decode.
-        for position, token_indices in enumerate(indices.unbind(1)):
-            for start in range(0, rows.numel(), _VERIFY_LOGITS_ROWS):
-                end = min(start + _VERIFY_LOGITS_ROWS, rows.numel())
-                logits = self.model.compute_logits(
-                    hidden_states[token_indices[start:end]]
-                )
-                torch.argmax(logits, dim=-1, out=predictions[position, start:end])
-                if nan_counts is not None:
-                    nan_counts[position, start:end] = logits.isnan().sum(dim=-1)
-                del logits
-        predictions = predictions.T
+        for start in range(0, total, _VERIFY_LOGITS_ROWS):
+            end = min(start + _VERIFY_LOGITS_ROWS, total)
+            logits = self.model.compute_logits(hidden_states[flat_indices[start:end]])
+            torch.argmax(logits, dim=-1, out=predictions[start:end])
+            if nan_counts is not None:
+                nan_counts[start:end] = logits.isnan().sum(dim=-1)
+            del logits
+        predictions = predictions.view(rows.numel(), width)
         accepted = (predictions[:, :-1] == candidates).cumprod(dim=1).sum(dim=1)
         prefixes = (accepted + 1).to(torch.int32)
         last = indices.gather(1, accepted[:, None]).squeeze(1)
-        model = self.model.model
         self.model.get_rwkv_state_layer().commit_spec(
-            slots,
-            prefixes,
-            (
-                layer.linear_attn.w0
-                for layer in islice(model.layers, model.start_layer, model.end_layer)
-            ),
+            slots, prefixes, self._decay_biases
         )
         if rows_np.size == batch.num_reqs:
-            nans = None if nan_counts is None else nan_counts.view(width, -1).sum(dim=0)
+            nans = None if nan_counts is None else nan_counts.view(-1, width).sum(dim=1)
             return SamplerOutput(
-                predictions.contiguous(), None, nans, prefixes, width - prefixes
+                predictions, None, nans, prefixes, width - prefixes
             ), last
 
         mask = np.ones(batch.num_reqs, dtype=bool)
@@ -154,7 +152,7 @@ class RwkvMtpSpeculator:
         nans = None
         if nan_counts is not None:
             nans = nan_counts.new_empty(batch.num_reqs)
-            nans.index_copy_(0, rows, nan_counts.view(width, -1).sum(dim=0))
+            nans.index_copy_(0, rows, nan_counts.view(-1, width).sum(dim=1))
             nans.index_copy_(0, ordinary, ordinary_output.num_nans.to(nans.dtype))
         last_token_indices = batch.logits_indices.index_copy(
             0, rows, last.to(batch.logits_indices.dtype)
@@ -180,6 +178,15 @@ class RwkvMtpSpeculator:
             )
             token_ids = torch.nn.functional.pad(token_ids, (0, capacity - count))
         return loop.replay(hidden_states, token_ids)[:count]
+
+    def finish_step(
+        self,
+        drafts: torch.Tensor,
+        slots: torch.Tensor,
+        lengths: torch.Tensor,
+        tokens: torch.Tensor,
+    ) -> None:
+        mtp_finish_step(drafts, slots, lengths, tokens)
 
 
 @triton.jit

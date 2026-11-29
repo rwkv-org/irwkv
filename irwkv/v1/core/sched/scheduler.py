@@ -136,6 +136,9 @@ class Scheduler(SchedulerInterface):
             and self.kv_events_config.enable_kv_cache_events
         )
         self.num_sampled_tokens_per_step = 1
+        self.mtp_max_batch_size: int = getattr(
+            irwkv_config.model_config.hf_config, "mtp_max_batch_size", 0
+        )
 
         # Create KVConnector for the Scheduler. Note that each Worker
         # will have a corresponding KVConnector with Role=WORKER.
@@ -588,7 +591,10 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens = len(request.spec_token_ids)
             if num_spec_tokens:
                 assert not request.spec_verify
-                if num_new_tokens != 1:
+                if num_new_tokens != 1 or (
+                    self.mtp_max_batch_size
+                    and num_eligible_reqs > self.mtp_max_batch_size
+                ):
                     request.spec_token_ids.clear()
                     num_spec_tokens = 0
             if num_spec_tokens:

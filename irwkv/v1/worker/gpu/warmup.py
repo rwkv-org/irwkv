@@ -204,6 +204,7 @@ def warmup_kernels(
 ) -> None:
     decode_query_len = model_runner.decode_query_len
     mtp_depth = getattr(model_runner.model_state, "mtp_depth", 0)
+    mtp_max_batch = getattr(model_runner.model_state, "mtp_max_batch_size", 0)
     verify_width = mtp_depth + 1
     budget = model_runner.scheduler_config.max_num_batched_tokens
     # Use decode_query_len + 1 tokens so the prefill batch's per-request query
@@ -267,7 +268,11 @@ def warmup_kernels(
         # the large-batch DeltaLog paths. Use each warmup request once.
         for size in (1, 2, 4, 16, 128):
             stop = start + size
-            if stop > max(1, num_reqs - 1) or size * verify_width > budget:
+            if (
+                (mtp_max_batch and size > mtp_max_batch)
+                or stop > max(1, num_reqs - 1)
+                or size * verify_width > budget
+            ):
                 break
             verify_batches.append(list(range(start, stop)))
             start = stop
@@ -402,7 +407,12 @@ def warmup_kernels(
         ]
         if indices:
             spec_flags = [True] * len(indices)
-            if len(batch) == 1 and num_reqs > 1 and verify_width < budget:
+            if (
+                len(batch) == 1
+                and num_reqs > 1
+                and verify_width < budget
+                and (not mtp_max_batch or len(indices) < mtp_max_batch)
+            ):
                 indices.append(num_reqs - 1)
                 spec_flags.append(False)
             _run_decode_step(indices, spec_flags)

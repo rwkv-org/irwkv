@@ -121,6 +121,13 @@ def _load_flashrwkv2() -> Any:
     return flashrwkv2
 
 
+def _wkv_recurrent(state_dtype: torch.dtype) -> Any:
+    flashrwkv2 = _load_flashrwkv2()
+    if state_dtype == torch.float16:
+        return flashrwkv2.infer_tmix_wkv7_recurrent_fp16_forward_varlen
+    return flashrwkv2.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen
+
+
 def _validate_config(config: Any) -> None:
     if getattr(config, "architecture_version", None) != "rwkv7":
         raise ValueError("RWKV requires architecture_version='rwkv7'")
@@ -208,6 +215,13 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._wkv_handles: list[_FlashRWKVStateHandle] = []
         self._live_graph_tickets: list[object] = []
         self.mtp_depth = getattr(config, "mtp_depth", 0)
+        max_num_seqs = irwkv_config.scheduler_config.max_num_seqs
+        configured_max_batch = getattr(config, "mtp_max_batch_size", 0)
+        self.mtp_max_batch_size = (
+            min(max_num_seqs, configured_max_batch or max_num_seqs)
+            if self.mtp_depth
+            else 0
+        )
         self._spec_scratch_handle: _FlashRWKVStateHandle | None = None
         self._spec_wkv_cache: torch.Tensor | None = None
         self._spec_norm_tmix: torch.Tensor | None = None
@@ -215,6 +229,16 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._spec_commit: torch.Tensor | None = None
         self._spec_rows: torch.Tensor | None = None
         self._spec_positions: torch.Tensor | None = None
+        self._spec_commit_graphs: dict[
+            int,
+            tuple[
+                torch.cuda.CUDAGraph,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                object,
+            ],
+        ] = {}
         self.kv_cache = torch.tensor([])
 
         static_context = irwkv_config.compilation_config.static_forward_context
@@ -231,7 +255,7 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
     def allocate_spec_workspace(self, device: torch.device) -> None:
         if not self.mtp_depth or self._spec_scratch_handle is not None:
             return
-        batch = self._irwkv_config.scheduler_config.max_num_seqs
+        batch = self.mtp_max_batch_size
         tokens = batch * (self.mtp_depth + 1)
         layers = self.num_local_layers
         channels = self.hidden_size
@@ -365,6 +389,7 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._spec_commit = None
         self._spec_rows = None
         self._spec_positions = None
+        self._spec_commit_graphs.clear()
         self.kv_cache = torch.tensor([])
 
     @property
@@ -534,29 +559,26 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         if metadata.retain_ticket:
             self._live_graph_tickets.append(spec.scratch_ticket)
 
-    def commit_spec(
+    def _commit_wkv(
         self,
         slots: torch.Tensor,
         prefix_lens: torch.Tensor,
-        decay_biases: Iterable[torch.Tensor],
-    ) -> None:
+        offsets: torch.Tensor,
+        active_sequences: torch.Tensor,
+        decay_biases: Sequence[torch.Tensor],
+    ) -> object:
         assert self._spec_wkv_cache is not None and self._spec_commit is not None
-        assert self._spec_rows is not None and self._spec_positions is not None
-        assert self._tmix_shift_pool is not None and self._cmix_shift_pool is not None
-        assert self._spec_norm_tmix is not None and self._spec_norm_cmix is not None
-        flashrwkv2 = _load_flashrwkv2()
+        assert self._spec_positions is not None
         width = self.mtp_depth + 1
         batch = slots.numel()
         capacity = batch * width
-        offsets = torch.nn.functional.pad(
-            prefix_lens.cumsum(0, dtype=torch.int32), (1, 0)
-        )
+        torch.cumsum(prefix_lens, 0, dtype=torch.int32, out=offsets[1:])
         positions = self._spec_positions[:capacity]
         rows = torch.searchsorted(offsets[1:], positions, right=True).clamp_max_(
             batch - 1
         )
         gather = (rows * width + positions - offsets[rows]).clamp_max_(capacity - 1)
-        ticket = flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
+        ticket = _load_flashrwkv2().prepare_tmix_wkv7_recurrent_metadata(
             offsets,
             slots,
             state_pool_size=self.state_pool_size,
@@ -564,13 +586,9 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
             sequence_capacity=batch,
             max_seqlen_capacity=width,
             num_active_tokens=offsets[-1:],
-            num_active_sequences=self._spec_rows[batch - 1 : batch] + 1,
+            num_active_sequences=active_sequences,
         )
-        recurrent = (
-            flashrwkv2.infer_tmix_wkv7_recurrent_fp16_forward_varlen
-            if self.state_dtype == torch.float16
-            else flashrwkv2.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen
-        )
+        recurrent = _wkv_recurrent(self.state_dtype)
         # Keep each plane contiguous, including when this batch is below capacity.
         packed = self._spec_commit.flatten()[: 5 * capacity * self.hidden_size].view(
             5, capacity, self.num_heads, self.head_size
@@ -590,6 +608,88 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
                 max_seqlen=width,
                 validated_metadata=ticket,
                 save=False,
+            )
+        return ticket
+
+    def capture_spec_commit_graphs(
+        self,
+        capacities: Sequence[int],
+        decay_biases: Sequence[torch.Tensor],
+    ) -> None:
+        if (
+            not self.mtp_depth
+            or not self._wkv_handles
+            or self._spec_wkv_cache is None
+            or not self._spec_wkv_cache.is_cuda
+        ):
+            return
+        device = self._spec_wkv_cache.device
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        pool = next(
+            (entry[0].pool() for entry in self._spec_commit_graphs.values()), None
+        )
+        for capacity in capacities:
+            if capacity in self._spec_commit_graphs:
+                continue
+            with torch.cuda.stream(stream):
+                slots = torch.zeros(capacity, dtype=torch.int32, device=device)
+                prefix_lens = torch.zeros(capacity, dtype=torch.int32, device=device)
+                offsets = torch.zeros(capacity + 1, dtype=torch.int32, device=device)
+                active_sequences = torch.zeros(1, dtype=torch.int32, device=device)
+                for _ in range(2):
+                    self._commit_wkv(
+                        slots, prefix_lens, offsets, active_sequences, decay_biases
+                    )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool, stream=stream):
+                ticket = self._commit_wkv(
+                    slots, prefix_lens, offsets, active_sequences, decay_biases
+                )
+            if pool is None:
+                pool = graph.pool()
+            self._spec_commit_graphs[capacity] = (
+                graph,
+                slots,
+                prefix_lens,
+                active_sequences,
+                ticket,
+            )
+        torch.cuda.current_stream(device).wait_stream(stream)
+
+    def commit_spec(
+        self,
+        slots: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        decay_biases: Sequence[torch.Tensor],
+    ) -> None:
+        assert self._spec_rows is not None
+        assert self._tmix_shift_pool is not None and self._cmix_shift_pool is not None
+        assert self._spec_norm_tmix is not None and self._spec_norm_cmix is not None
+        width = self.mtp_depth + 1
+        batch = slots.numel()
+        capacity = (
+            next((size for size in self._spec_commit_graphs if size >= batch), None)
+            if slots.is_cuda
+            else None
+        )
+        if capacity is not None:
+            graph, g_slots, g_prefix, g_active, _ = self._spec_commit_graphs[capacity]
+            g_slots[:batch].copy_(slots)
+            g_prefix[:batch].copy_(prefix_lens)
+            if batch < capacity:
+                g_slots[batch:].zero_()
+                g_prefix[batch:].zero_()
+            g_active.fill_(batch)
+            graph.replay()
+        else:
+            offsets = slots.new_zeros(batch + 1)
+            self._commit_wkv(
+                slots,
+                prefix_lens,
+                offsets,
+                self._spec_rows[batch - 1 : batch] + 1,
+                decay_biases,
             )
         last = (self._spec_rows[:batch] * width + prefix_lens - 1).long()
         shift_slots = slots.long()
@@ -812,11 +912,7 @@ class RwkvAttention(nn.Module):
                 max_seqlen=metadata.max_seqlen,
             )
         )
-        recurrent = (
-            flashrwkv2.infer_tmix_wkv7_recurrent_fp16_forward_varlen
-            if state_dtype == torch.float16
-            else flashrwkv2.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen
-        )
+        recurrent = _wkv_recurrent(state_dtype)
         spec = metadata.spec
         if saved_wkv is not None:
             assert spec is not None
@@ -1121,6 +1217,8 @@ class RwkvModel(nn.Module):
         spec = metadata.spec if metadata is not None else None
         mixed_norm = None
         state_layer = self.rwkv_state
+        scratch = spec_norm_tmix = spec_norm_cmix = spec_wkv_cache = None
+        cached_tokens = 0
         if spec is not None:
             assert metadata is not None
             if spec.scratch_ticket is None:
@@ -1128,6 +1226,12 @@ class RwkvModel(nn.Module):
             if spec.ordinary_copy is not None:
                 mixed_norm = torch.empty_like(hidden_states)
             cached_tokens = spec.token_indices.numel()
+            scratch = state_layer._spec_scratch_handle
+            spec_norm_tmix = state_layer._spec_norm_tmix
+            spec_norm_cmix = state_layer._spec_norm_cmix
+            spec_wkv_cache = state_layer._spec_wkv_cache
+            assert scratch is not None and spec_wkv_cache is not None
+            assert spec_norm_tmix is not None and spec_norm_cmix is not None
         for local_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer)
         ):
@@ -1136,11 +1240,8 @@ class RwkvModel(nn.Module):
             saved_tmix = saved_cmix = saved_wkv = None
             if spec is not None:
                 assert state is not None and metadata is not None
-                scratch = state_layer._spec_scratch_handle
-                assert scratch is not None
-                assert state_layer._spec_norm_tmix is not None
-                assert state_layer._spec_norm_cmix is not None
-                assert state_layer._spec_wkv_cache is not None
+                assert scratch is not None and spec_wkv_cache is not None
+                assert spec_norm_tmix is not None and spec_norm_cmix is not None
                 tmix, main, cmix = state
                 scratch.copy_slots_(
                     main,
@@ -1149,9 +1250,9 @@ class RwkvModel(nn.Module):
                     validated_metadata=metadata.validated_metadata,
                 )
                 state = (tmix, scratch, cmix)
-                saved_tmix = state_layer._spec_norm_tmix[local_idx, :cached_tokens]
-                saved_cmix = state_layer._spec_norm_cmix[local_idx, :cached_tokens]
-                saved_wkv = state_layer._spec_wkv_cache[local_idx, :, :cached_tokens]
+                saved_tmix = spec_norm_tmix[local_idx, :cached_tokens]
+                saved_cmix = spec_norm_cmix[local_idx, :cached_tokens]
+                saved_wkv = spec_wkv_cache[local_idx, :, :cached_tokens]
             hidden_states, residual, v_first = layer(
                 hidden_states,
                 residual,

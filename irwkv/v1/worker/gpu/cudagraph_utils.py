@@ -149,6 +149,7 @@ class CudaGraphManager:
         ubatch_runner: "UBatchRunner | None" = None,
         requires_max_query_len: bool = False,
         spec_decode_query_len: int | None = None,
+        spec_decode_max_reqs: int | None = None,
     ):
         self.irwkv_config = irwkv_config
         self.device = device
@@ -162,6 +163,7 @@ class CudaGraphManager:
         self.ubatch_runner = ubatch_runner
         self.requires_max_query_len = requires_max_query_len
         self.spec_decode_query_len = spec_decode_query_len
+        self.spec_decode_max_reqs = spec_decode_max_reqs
 
         self.tp_size = irwkv_config.parallel_config.tensor_parallel_size
         self.is_first_pp_rank = get_pp_group().is_first_rank
@@ -319,7 +321,12 @@ class CudaGraphManager:
             from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_batch_capacities
 
             width = self.spec_decode_query_len
-            capacity = min(self.max_num_reqs, max_cg_capture_size // width)
+            max_spec_reqs = (
+                self.max_num_reqs
+                if self.spec_decode_max_reqs is None
+                else min(self.max_num_reqs, self.spec_decode_max_reqs)
+            )
+            capacity = min(max_spec_reqs, max_cg_capture_size // width)
             if capacity:
                 self._spec_capture_descs = [
                     BatchExecutionDescriptor(
@@ -547,6 +554,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         ubatch_runner: "UBatchRunner | None" = None,
         requires_max_query_len: bool = False,
         spec_decode_query_len: int | None = None,
+        spec_decode_max_reqs: int | None = None,
     ):
         super().__init__(
             irwkv_config,
@@ -557,6 +565,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             ubatch_runner=ubatch_runner,
             requires_max_query_len=requires_max_query_len,
             spec_decode_query_len=spec_decode_query_len,
+            spec_decode_max_reqs=spec_decode_max_reqs,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

@@ -28,6 +28,15 @@ from irwkv.v1.worker.gpu.sample.sampler import Sampler
 from irwkv.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 
 
+def _finishes_prefill(input_batch: InputBatch) -> np.ndarray:
+    num_reqs = input_batch.num_reqs
+    return (
+        input_batch.num_computed_prefill_tokens_np[:num_reqs]
+        + input_batch.num_scheduled_tokens[:num_reqs]
+        >= input_batch.prefill_len_np[:num_reqs]
+    )
+
+
 class _RwkvSamplingGraph:
     def __init__(
         self,
@@ -134,24 +143,30 @@ class RwkvSampler(Sampler):
         self._graph_cu_num_logits = UvaBackedTensor(max_num_reqs + 1, dtype=torch.int32)
         self._sampling_graphs: dict[int, _RwkvSamplingGraph] = {}
         if capture_graphs:
-            capacities = (1, 2, 4, 8, 16, 32, 64, 128, 256, 320, 512)
-            for capacity in capacities:
-                if capacity <= max_num_reqs:
-                    self._sampling_graphs[capacity] = _RwkvSamplingGraph(
-                        model,
-                        self._sample,
-                        self._rapid_penalties,
-                        self._rapid_sampling_states,
-                        capacity,
-                    )
-            if max_num_reqs not in self._sampling_graphs:
-                self._sampling_graphs[max_num_reqs] = _RwkvSamplingGraph(
+            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_batch_capacities
+
+            for capacity in mtp_batch_capacities(max_num_reqs):
+                self._sampling_graphs[capacity] = _RwkvSamplingGraph(
                     model,
                     self._sample,
                     self._rapid_penalties,
                     self._rapid_sampling_states,
-                    max_num_reqs,
+                    capacity,
                 )
+
+    def _stage_active(
+        self,
+        active_rows_np: np.ndarray,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
+        num_active = len(active_rows_np)
+        active_slots_np = idx_mapping_np[active_rows_np]
+        self._active_rows.np[:num_active] = active_rows_np
+        self._active_slots.np[:num_active] = active_slots_np
+        active_rows = self._active_rows.copy_to_uva(num_active)
+        active_slots = self._active_slots.copy_to_uva(num_active)
+        return active_slots_np, active_rows, active_slots, idx_mapping[active_rows]
 
     def sample_hidden_states(
         self,
@@ -170,11 +185,7 @@ class RwkvSampler(Sampler):
             return None
 
         num_reqs = input_batch.num_reqs
-        finishes_prefill = (
-            input_batch.num_computed_prefill_tokens_np[:num_reqs]
-            + input_batch.num_scheduled_tokens[:num_reqs]
-            >= input_batch.prefill_len_np[:num_reqs]
-        )
+        finishes_prefill = _finishes_prefill(input_batch)
         active_rows_np = np.flatnonzero(finishes_prefill)
         num_active = len(active_rows_np)
         if num_active == 0:
@@ -205,12 +216,9 @@ class RwkvSampler(Sampler):
 
         capacity = next(size for size in self._sampling_graphs if size >= num_active)
         sampling_graph = self._sampling_graphs[capacity]
-        active_slots_np = idx_mapping_np[active_rows_np]
-        self._active_rows.np[:num_active] = active_rows_np
-        self._active_slots.np[:num_active] = active_slots_np
-        active_rows = self._active_rows.copy_to_uva(num_active)
-        active_slots = self._active_slots.copy_to_uva(num_active)
-        active_slots_i64 = input_batch.idx_mapping[active_rows]
+        active_slots_np, active_rows, active_slots, active_slots_i64 = (
+            self._stage_active(active_rows_np, input_batch.idx_mapping, idx_mapping_np)
+        )
 
         sampling_graph.hidden_states[:num_active].copy_(
             hidden_states.index_select(0, active_rows)
@@ -399,23 +407,15 @@ class RwkvSampler(Sampler):
             raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
 
         num_reqs = input_batch.num_reqs
-        finishes_prefill = (
-            input_batch.num_computed_prefill_tokens_np[:num_reqs]
-            + input_batch.num_scheduled_tokens[:num_reqs]
-            >= input_batch.prefill_len_np[:num_reqs]
-        )
-        active_rows_np = np.flatnonzero(finishes_prefill)
+        active_rows_np = np.flatnonzero(_finishes_prefill(input_batch))
         num_active = len(active_rows_np)
         sampled = torch.zeros(num_reqs, dtype=torch.int64, device=logits.device)
         if num_active == 0:
             return sampled, logits
 
-        active_slots_np = idx_mapping_np[active_rows_np]
-        self._active_rows.np[:num_active] = active_rows_np
-        self._active_slots.np[:num_active] = active_slots_np
-        active_rows = self._active_rows.copy_to_uva(num_active)
-        active_slots = self._active_slots.copy_to_uva(num_active)
-        active_slots_i64 = idx_mapping[active_rows]
+        active_slots_np, active_rows, active_slots, active_slots_i64 = (
+            self._stage_active(active_rows_np, idx_mapping, idx_mapping_np)
+        )
         active_logits = logits if num_active == num_reqs else logits[active_rows]
         active_logits = self._apply_logits_processors(
             active_logits,
@@ -471,6 +471,7 @@ class RwkvModelState(DefaultModelState):
         self._sampler: RwkvSampler | None = None
         self._model = model
         self.mtp_depth = getattr(model.config, "mtp_depth", 0)
+        self.mtp_max_batch_size = self._state_layer.mtp_max_batch_size
         self.mtp_speculator = None
         self._mtp_eligible_mask = np.zeros(self.max_num_reqs, dtype=bool)
         self._mtp_verify_slots: torch.Tensor | None = None
@@ -482,7 +483,7 @@ class RwkvModelState(DefaultModelState):
             from irwkv.v1.worker.gpu.rwkv_mtp_spec import RwkvMtpSpeculator
 
             self.mtp_speculator = RwkvMtpSpeculator(
-                model, self.max_num_reqs, self._capture_sampling_graphs
+                model, self.mtp_max_batch_size, self._capture_sampling_graphs
             )
 
     def custom_sampler(self, sampler: Any) -> Any:
@@ -599,14 +600,14 @@ class RwkvModelState(DefaultModelState):
 
     def draft_mtp(self, hidden_states, batch, sampled, last):
         assert self.mtp_speculator is not None and self._sampler is not None
+        if (
+            batch.num_reqs > self.mtp_max_batch_size
+            or not _finishes_prefill(batch).all()
+        ):
+            return None
         slots = batch.idx_mapping_np
-        finishes_prefill = (
-            batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens
-            >= batch.prefill_len_np
-        )
         eligible = (
-            finishes_prefill
-            & self._mtp_eligible_mask[slots]
+            self._mtp_eligible_mask[slots]
             & ~self._sampler.needs_logits_processing[slots]
         )
         rows_np = np.flatnonzero(eligible)
@@ -616,6 +617,11 @@ class RwkvModelState(DefaultModelState):
         tokens = sampled.sampled_token_ids[rows, sampled.num_sampled[rows].long() - 1]
         drafts = self.mtp_speculator.draft(hidden_states[last[rows]], tokens)
         return [batch.req_ids[row] for row in rows_np], batch.idx_mapping[rows], drafts
+
+    def finish_mtp_step(self, drafts, total_len, all_token_ids) -> None:
+        assert self.mtp_speculator is not None
+        _, slots, draft_ids = drafts
+        self.mtp_speculator.finish_step(draft_ids, slots, total_len, all_token_ids)
 
     def preprocess_state(
         self,

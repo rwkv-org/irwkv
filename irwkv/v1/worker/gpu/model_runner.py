@@ -117,6 +117,7 @@ from irwkv.v1.worker.gpu.kv_connector import (
     get_kv_connector,
 )
 from irwkv.v1.worker.gpu.model_states import init_model_state
+from irwkv.v1.worker.gpu.model_states.rwkv import RwkvModelState
 from irwkv.v1.worker.gpu.pp_utils import PPHandler
 from irwkv.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
@@ -302,6 +303,12 @@ class GPUModelRunner:
         # Initialize the components that require the model.
         self.model_state = init_model_state(
             self.irwkv_config, self.model, self.encoder_cache, self.device
+        )
+        self._rwkv_mtp_state: RwkvModelState | None = (
+            self.model_state
+            if isinstance(self.model_state, RwkvModelState)
+            and self.model_state.mtp_speculator is not None
+            else None
         )
 
         self.decode_query_len = 1
@@ -641,6 +648,7 @@ class GPUModelRunner:
             piecewise_capture_available=piecewise_capture_available,
         )
         mtp_depth = getattr(self.model_state, "mtp_depth", 0)
+        mtp_max_batch = getattr(self.model_state, "mtp_max_batch_size", 0)
         self.cudagraph_manager = ModelCudaGraphManager(
             self.irwkv_config,
             self.device,
@@ -649,6 +657,9 @@ class GPUModelRunner:
             ubatch_runner=self.ubatch_runner,
             requires_max_query_len=(self.model_state.requires_cudagraph_max_query_len),
             spec_decode_query_len=mtp_depth + 1
+            if mtp_depth and self.dp_size == 1
+            else None,
+            spec_decode_max_reqs=mtp_max_batch
             if mtp_depth and self.dp_size == 1
             else None,
         )
@@ -1747,12 +1758,7 @@ class GPUModelRunner:
             )
 
         last_token_indices = input_batch.logits_indices
-        rwkv_mtp_state = None
-        if getattr(self.model_state, "mtp_speculator", None) is not None:
-            from irwkv.v1.worker.gpu.model_states.rwkv import RwkvModelState
-
-            assert isinstance(self.model_state, RwkvModelState)
-            rwkv_mtp_state = self.model_state
+        rwkv_mtp_state = self._rwkv_mtp_state
         if input_batch.spec_verify_rows is None:
             sampler_output, num_sampled, num_rejected = self.sample(
                 hidden_states, input_batch, grammar_output
@@ -1833,12 +1839,9 @@ class GPUModelRunner:
             input_batch.query_start_loc,
         )
         if drafts is not None:
-            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_finish_step
-
-            _, slots, draft_ids = drafts
-            mtp_finish_step(
-                draft_ids,
-                slots,
+            assert rwkv_mtp_state is not None
+            rwkv_mtp_state.finish_mtp_step(
+                drafts,
                 self.req_states.total_len.gpu,
                 self.req_states.all_token_ids.gpu,
             )

@@ -83,20 +83,25 @@ class MambaModelConfig(VerifyAndUpdateConfig):
 
 
 class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
+    DEFAULT_MTP_MAX_BATCH_SIZE = 16
     LORA_KEYS = frozenset(("r", "lora_alpha", "use_nora", "target_modules"))
     LORA_TARGET_MODULES = frozenset(
         ("r_proj", "k_proj", "v_proj", "o_proj", "mlp.key", "mlp.value", "lm_head")
     )
 
     @staticmethod
-    def configure_mtp(model_config: "ModelConfig") -> None:
+    def configure_mtp(model_config: "ModelConfig", max_num_seqs: int) -> None:
         config = model_config.hf_config
         available_depth = getattr(config, "mtp_depth", 0)
         requested_depth = envs.IRWKV_RWKV_MTP_DEPTH
+        requested_max_batch = envs.IRWKV_RWKV_MTP_MAX_BATCH_SIZE
         if requested_depth is not None and requested_depth < 0:
             raise ValueError("IRWKV_RWKV_MTP_DEPTH must be nonnegative")
+        if requested_max_batch is not None and requested_max_batch <= 0:
+            raise ValueError("IRWKV_RWKV_MTP_MAX_BATCH_SIZE must be positive")
         if requested_depth == 0:
             config.mtp_depth = 0
+            config.mtp_max_batch_size = 0
             return
         model_dir = Path(model_config.model)
         sidecar_config = model_dir / "mtp_config.json"
@@ -132,6 +137,14 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
             available_depth
             if requested_depth is None
             else min(available_depth, requested_depth)
+        )
+        max_batch = (
+            RwkvForCausalLMConfig.DEFAULT_MTP_MAX_BATCH_SIZE
+            if requested_max_batch is None
+            else requested_max_batch
+        )
+        config.mtp_max_batch_size = (
+            min(max_num_seqs, max_batch) if config.mtp_depth else 0
         )
 
     @staticmethod
@@ -204,7 +217,9 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
             raise ValueError("RWKV does not support stochastic cache rounding")
         if not irwkv_config.scheduler_config.enable_chunked_prefill:
             raise ValueError("RWKV requires chunked prefill")
-        RwkvForCausalLMConfig.configure_mtp(model_config)
+        RwkvForCausalLMConfig.configure_mtp(
+            model_config, irwkv_config.scheduler_config.max_num_seqs
+        )
         if model_config.hf_config.mtp_depth:
             if parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("RWKV MTP requires pipeline parallel size 1")
