@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -56,6 +57,7 @@ from irwkv.entrypoints.openai.responses.serving import (
     extract_tool_types,
 )
 from irwkv.entrypoints.serve.engine.protocol import ErrorResponse
+from irwkv.exceptions import GenerationError, IRWKVValidationError
 from irwkv.inputs import tokens_input
 from irwkv.logprobs import Logprob as SampleLogprob
 from irwkv.outputs import CompletionOutput, RequestOutput
@@ -1019,6 +1021,109 @@ async def test_responses_streaming_metrics_only_on_completed_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(
+    ("error", "code", "param"),
+    [
+        (
+            IRWKVValidationError("bad grammar", parameter="structured_outputs"),
+            "invalid_request_error",
+            "structured_outputs",
+        ),
+        (GenerationError("failed generation"), "server_error", None),
+    ],
+)
+async def test_responses_stream_reports_generation_error(
+    error, code, param, background
+):
+    serving = _make_serving_instance()
+    request = ResponsesRequest(
+        input="hi", stream=True, store=background, background=background
+    )
+    context = _make_simple_context_with_output("hello", [10, 20])
+
+    async def failing_generation():
+        yield context
+        raise error
+
+    args = dict(
+        sampling_params=SamplingParams(max_tokens=16),
+        result_generator=failing_generation(),
+        context=context,
+        model_name="test-model",
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    if background:
+        stored = MagicMock(status="queued")
+        serving.response_store[request.request_id] = stored
+        await serving._run_background_request_stream(request, **args)
+        async with asyncio.timeout(2):
+            events = [
+                event
+                async for event in serving.responses_background_stream_generator(
+                    request.request_id
+                )
+            ]
+            assert not [
+                event
+                async for event in serving.responses_background_stream_generator(
+                    request.request_id, starting_after=events[-1].sequence_number
+                )
+            ]
+        assert stored.status == "failed"
+    else:
+        events = [
+            event async for event in serving.responses_stream_generator(request, **args)
+        ]
+
+    assert events[-1].type == "error"
+    assert events[-1].code == code
+    assert events[-1].param == param
+    assert events[-1].message == str(error)
+    assert all(event.type != "response.completed" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_responses_background_stream_exits_when_cancelled():
+    serving = _make_serving_instance()
+    request = ResponsesRequest(input="hi", stream=True, store=True, background=True)
+    context = _make_simple_context_with_output("hello", [10])
+    started = asyncio.Event()
+
+    async def cancelled_generation():
+        yield context
+        started.set()
+        await asyncio.sleep(10)
+
+    task = asyncio.create_task(
+        serving._run_background_request_stream(
+            request,
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=cancelled_generation(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    async with asyncio.timeout(2):
+        events = [
+            event
+            async for event in serving.responses_background_stream_generator(
+                request.request_id
+            )
+        ]
+    assert events
+    assert all(event.type != "response.completed" for event in events)
+
+
+@pytest.mark.asyncio
 async def test_responses_metrics_suppressed_for_multiple_generation_turns():
     response = await _make_full_metrics_response(
         True, request_metrics_cover_all_generation_turns=False
@@ -1070,205 +1175,100 @@ def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):
 
 class TestStreamingReasoningToContentTransition:
     """Tests for _process_simple_streaming_events reasoning-to-content
-    transition, specifically the fix for mixed deltas that carry both
-    reasoning and content simultaneously."""
+    transition, including mixed deltas carrying reasoning and content."""
+
+    @staticmethod
+    async def _collect_events(monkeypatch, delta_sequence: list[DeltaMessage]):
+        monkeypatch.setattr(envs, "IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+        serving = _make_serving_instance_with_reasoning()
+        response_parser = _mock_parser_with_reasoning(serving, delta_sequence)
+        contexts = [
+            _make_simple_context_with_output(
+                f"chunk{i + 1}", [(i + 1) * 10], response_parser
+            )
+            for i in range(len(delta_sequence))
+        ]
+
+        async def result_generator():
+            for ctx in contexts:
+                yield ctx
+
+        _identity_increment._counter = 0  # type: ignore
+        return [
+            event
+            async for event in serving._process_simple_streaming_events(
+                request=ResponsesRequest(input="hi", tools=[], stream=True),
+                sampling_params=SamplingParams(max_tokens=64),
+                result_generator=result_generator(),
+                context=SimpleContext(response_parser=response_parser),
+                model_name="test-model",
+                tokenizer=MagicMock(),
+                request_metadata=RequestResponseMetadata(request_id="req"),
+                created_time=0,
+                _increment_sequence_number_and_return=_identity_increment,
+            )
+        ]
 
     @pytest.mark.asyncio
     async def test_mixed_delta_reasoning_and_content_emits_reasoning_delta(
         self, monkeypatch
     ):
-        """When the reasoning parser produces a delta with both reasoning
-        and content set (e.g. reasoning end and content start in the same
-        chunk), the trailing reasoning text must be emitted as a
-        ResponseReasoningTextDeltaEvent and included in the
-        ResponseReasoningTextDoneEvent text."""
-        monkeypatch.setattr(envs, "IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
-        serving = _make_serving_instance_with_reasoning()
+        events = await self._collect_events(
+            monkeypatch,
+            [
+                DeltaMessage(reasoning="thinking..."),
+                DeltaMessage(reasoning=" end", content="hello"),
+                DeltaMessage(content=" world"),
+            ],
+        )
 
-        # Sequence of DeltaMessages the mock orchestrator will return
-        delta_sequence = [
-            DeltaMessage(reasoning="thinking..."),
-            DeltaMessage(reasoning=" end", content="hello"),  # mixed delta
-            DeltaMessage(content=" world"),
-        ]
-        response_parser = _mock_parser_with_reasoning(serving, delta_sequence)
-        # Create contexts for each streaming chunk
-        contexts = [
-            _make_simple_context_with_output("chunk1", [10], response_parser),
-            _make_simple_context_with_output("chunk2", [20], response_parser),
-            _make_simple_context_with_output("chunk3", [30], response_parser),
-        ]
-
-        async def result_generator():
-            for ctx in contexts:
-                yield ctx
-
-        request = ResponsesRequest(input="hi", tools=[], stream=True)
-        sampling_params = SamplingParams(max_tokens=64)
-        metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
-
-        events = []
-        async for event in serving._process_simple_streaming_events(
-            request=request,
-            sampling_params=sampling_params,
-            result_generator=result_generator(),
-            context=SimpleContext(response_parser=response_parser),
-            model_name="test-model",
-            tokenizer=MagicMock(),
-            request_metadata=metadata,
-            created_time=0,
-            _increment_sequence_number_and_return=_identity_increment,
-        ):
-            events.append(event)
-
-        # The first reasoning delta should be emitted
         reasoning_deltas = [
-            e for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
+            e.delta for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
         ]
-        assert len(reasoning_deltas) == 2
-        assert reasoning_deltas[0].delta == "thinking..."
-        # The trailing reasoning from the mixed delta must also be emitted
-        assert reasoning_deltas[1].delta == " end"
+        assert reasoning_deltas == ["thinking...", " end"]
 
-        # The done event must include both reasoning parts
         reasoning_done = [
-            e for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
+            e.text for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
         ]
-        assert len(reasoning_done) == 1
-        assert reasoning_done[0].text == "thinking... end"
+        assert reasoning_done == ["thinking... end"]
 
-        # Content deltas should be emitted for both the mixed delta's
-        # content and the pure content delta
-        text_deltas = [e for e in events if isinstance(e, ResponseTextDeltaEvent)]
-        assert len(text_deltas) == 2
-        assert text_deltas[0].delta == "hello"
-        assert text_deltas[1].delta == " world"
+        text_deltas = [e.delta for e in events if isinstance(e, ResponseTextDeltaEvent)]
+        assert text_deltas == ["hello", " world"]
 
     @pytest.mark.asyncio
     async def test_transition_without_mixed_delta_no_extra_reasoning_event(
         self, monkeypatch
     ):
-        """When the transition from reasoning to content is clean (no mixed
-        delta), no extra reasoning delta event should be emitted."""
-        monkeypatch.setattr(envs, "IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
-        serving = _make_serving_instance_with_reasoning()
+        events = await self._collect_events(
+            monkeypatch,
+            [DeltaMessage(reasoning="thinking"), DeltaMessage(content="answer")],
+        )
 
-        delta_sequence = [
-            DeltaMessage(reasoning="thinking"),
-            DeltaMessage(content="answer"),
+        assert [
+            e.delta for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
+        ] == ["thinking"]
+        assert [
+            e.text for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
+        ] == ["thinking"]
+        assert [e.delta for e in events if isinstance(e, ResponseTextDeltaEvent)] == [
+            "answer"
         ]
-        response_parser = _mock_parser_with_reasoning(serving, delta_sequence)
-
-        contexts = [
-            _make_simple_context_with_output("chunk1", [10], response_parser),
-            _make_simple_context_with_output("chunk2", [20], response_parser),
-        ]
-
-        async def result_generator():
-            for ctx in contexts:
-                yield ctx
-
-        request = ResponsesRequest(input="hi", tools=[], stream=True)
-        sampling_params = SamplingParams(max_tokens=64)
-        metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
-
-        events = []
-        async for event in serving._process_simple_streaming_events(
-            request=request,
-            sampling_params=sampling_params,
-            result_generator=result_generator(),
-            context=SimpleContext(response_parser=response_parser),
-            model_name="test-model",
-            tokenizer=MagicMock(),
-            request_metadata=metadata,
-            created_time=0,
-            _increment_sequence_number_and_return=_identity_increment,
-        ):
-            events.append(event)
-
-        # Exactly one reasoning delta
-        reasoning_deltas = [
-            e for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
-        ]
-        assert len(reasoning_deltas) == 1
-        assert reasoning_deltas[0].delta == "thinking"
-
-        # Done event has just "thinking"
-        reasoning_done = [
-            e for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
-        ]
-        assert len(reasoning_done) == 1
-        assert reasoning_done[0].text == "thinking"
-
-        # One content delta
-        text_deltas = [e for e in events if isinstance(e, ResponseTextDeltaEvent)]
-        assert len(text_deltas) == 1
-        assert text_deltas[0].delta == "answer"
 
     @pytest.mark.asyncio
     async def test_reasoning_only_stream_no_content(self, monkeypatch):
-        """When the stream has only reasoning deltas and no content, the
-        reasoning done event should be emitted at finalization with the
-        full accumulated text, and no text delta events should appear."""
-        monkeypatch.setattr(envs, "IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
-        serving = _make_serving_instance_with_reasoning()
+        events = await self._collect_events(
+            monkeypatch,
+            [DeltaMessage(reasoning="step 1"), DeltaMessage(reasoning=" step 2")],
+        )
 
-        delta_sequence = [
-            DeltaMessage(reasoning="step 1"),
-            DeltaMessage(reasoning=" step 2"),
-        ]
-        response_parser = _mock_parser_with_reasoning(serving, delta_sequence)
+        assert [
+            e.delta for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
+        ] == ["step 1", " step 2"]
+        assert [
+            e.text for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
+        ] == ["step 1 step 2"]
+        assert not [e for e in events if isinstance(e, ResponseTextDeltaEvent)]
 
-        contexts = [
-            _make_simple_context_with_output("chunk1", [10], response_parser),
-            _make_simple_context_with_output("chunk2", [20], response_parser),
-        ]
-
-        async def result_generator():
-            for ctx in contexts:
-                yield ctx
-
-        request = ResponsesRequest(input="hi", tools=[], stream=True)
-        sampling_params = SamplingParams(max_tokens=64)
-        metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
-
-        events = []
-        async for event in serving._process_simple_streaming_events(
-            request=request,
-            sampling_params=sampling_params,
-            result_generator=result_generator(),
-            context=SimpleContext(response_parser=response_parser),
-            model_name="test-model",
-            tokenizer=MagicMock(),
-            request_metadata=metadata,
-            created_time=0,
-            _increment_sequence_number_and_return=_identity_increment,
-        ):
-            events.append(event)
-
-        # Two reasoning deltas
-        reasoning_deltas = [
-            e for e in events if isinstance(e, ResponseReasoningTextDeltaEvent)
-        ]
-        assert len(reasoning_deltas) == 2
-        assert reasoning_deltas[0].delta == "step 1"
-        assert reasoning_deltas[1].delta == " step 2"
-
-        # Done event at finalization with accumulated text
-        reasoning_done = [
-            e for e in events if isinstance(e, ResponseReasoningTextDoneEvent)
-        ]
-        assert len(reasoning_done) == 1
-        assert reasoning_done[0].text == "step 1 step 2"
-
-        # No content text deltas
-        text_deltas = [e for e in events if isinstance(e, ResponseTextDeltaEvent)]
-        assert len(text_deltas) == 0
-
-        # Final item should be a reasoning item
         item_done_events = [
             e for e in events if isinstance(e, ResponseOutputItemDoneEvent)
         ]

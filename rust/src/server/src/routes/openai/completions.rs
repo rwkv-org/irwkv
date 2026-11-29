@@ -154,7 +154,7 @@ async fn collect_completion(
     let collected = stream
         .collect_output()
         .await
-        .map_err(|error| server_error!("completion stream failed: {}", error.to_report_string()))?;
+        .map_err(|error| text_submit_error("completion stream failed", error))?;
     let finish_reason = collected.finish_reason.clone();
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
 
@@ -420,7 +420,7 @@ async fn completion_chunk_stream(
                     error = %error.as_report(),
                     "completion stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(text_submit_error("completion stream failed", error));
             }
         }
     }
@@ -525,39 +525,28 @@ async fn completion_sse_stream(
 
     while let Some(next) = stream.next().await {
         match next {
-            Ok(chunk) => y.yield_ok(to_sse_event(&chunk)).await,
+            Ok(chunk) => {
+                trace!(?chunk, "completion emitting chunk");
+                let event = Event::default()
+                    .json_data(&chunk)
+                    .expect("completion chunk must serialize to JSON");
+                y.yield_ok(event).await;
+            }
             Err(error) => {
-                y.yield_ok(to_error_sse_event(&error)).await;
+                let response = error.to_error_response();
+                trace!(?response, "completion emitting error");
+                let event = Event::default()
+                    .json_data(response)
+                    .expect("ErrorResponse must serialize to JSON");
+                y.yield_ok(event).await;
                 break;
             }
         }
     }
 
-    y.yield_ok(done_sse_event()).await;
-    Ok(())
-}
-
-/// Serialize one OpenAI chunk payload into one SSE `data:` event.
-fn to_sse_event(chunk: &CompletionSseChunk) -> Event {
-    trace!(?chunk, "completion emitting chunk");
-    Event::default()
-        .json_data(chunk)
-        .expect("completion chunk must serialize to JSON")
-}
-
-/// Serialize one OpenAI error payload into one SSE `data:` event.
-fn to_error_sse_event(error: &ApiError) -> Event {
-    let response = error.to_error_response();
-    trace!(?response, "completion emitting error");
-    Event::default()
-        .json_data(response)
-        .expect("ErrorResponse must serialize to JSON")
-}
-
-/// Build the terminal OpenAI SSE sentinel event.
-fn done_sse_event() -> Event {
     trace!("completion emitting done");
-    Event::default().data("[DONE]")
+    y.yield_ok(Event::default().data("[DONE]")).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -609,30 +598,18 @@ mod tests {
     }
 
     #[test]
-    fn final_chunk_maps_stop_finish_reason() {
-        let chunk =
-            final_chunk(&stream_envelope(), FinishReason::stop_eos()).expect("finish reason valid");
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("stop"));
-        assert_eq!(chunk.choices[0].text, "");
-    }
-
-    #[test]
-    fn final_chunk_maps_length_finish_reason() {
-        let chunk =
-            final_chunk(&stream_envelope(), FinishReason::Length).expect("finish reason valid");
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
-    }
-
-    #[test]
-    fn final_chunk_maps_abort_finish_reason() {
-        let chunk =
-            final_chunk(&stream_envelope(), FinishReason::Abort).expect("finish reason valid");
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("abort"));
-    }
-
-    #[test]
-    fn final_chunk_rejects_error_finish_reason() {
-        assert!(final_chunk(&stream_envelope(), FinishReason::Error).is_err());
+    fn final_chunk_maps_finish_reasons() {
+        let envelope = stream_envelope();
+        for (reason, expected) in [
+            (FinishReason::stop_eos(), "stop"),
+            (FinishReason::Length, "length"),
+            (FinishReason::Abort, "abort"),
+        ] {
+            let chunk = final_chunk(&envelope, reason).expect("finish reason valid");
+            assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some(expected));
+            assert_eq!(chunk.choices[0].text, "");
+        }
+        assert!(final_chunk(&envelope, FinishReason::Error).is_err());
     }
 
     #[tokio::test]

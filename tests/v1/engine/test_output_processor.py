@@ -5,12 +5,15 @@ import math
 import time
 from unittest.mock import MagicMock
 
+import msgspec
 import numpy as np
 import pytest
 
+from irwkv.exceptions import IRWKVValidationError
 from irwkv.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
 from irwkv.outputs import (
     CompletionOutput,
+    RequestError,
     RequestOutput,
     SamplingMask,
 )
@@ -26,6 +29,7 @@ from irwkv.v1.engine.output_processor import (
     RequestOutputCollector,
     RequestState,
 )
+from irwkv.v1.engine.parallel_sampling import ParentRequest
 from irwkv.v1.metrics.stats import IterationStats, PrefillStats
 from irwkv.v1.outputs import SamplingMaskLists
 from tests.v1.engine.utils import (
@@ -1134,6 +1138,111 @@ def test_iteration_stats(dummy_test_vectors):
 
     assert iteration_stats.num_prompt_tokens == 0
     assert iteration_stats.num_generation_tokens == num_active
+
+
+def test_rust_request_tuple_preserves_priority_trace_and_session():
+    # An EngineCoreRequest from the Rust frontend, including its DP wave slot.
+    wire = [
+        "rust-request",
+        [1, 2],
+        None,
+        {"max_tokens": 2},
+        1.0,
+        None,
+        0,
+        None,
+        None,
+        1,
+        3,
+        -4,
+        {"traceparent": "sample"},
+        False,
+        "external",
+        None,
+        None,
+        False,
+        "session",
+    ]
+
+    request = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(wire), type=EngineCoreRequest
+    )
+
+    assert request.client_index == 1
+    assert request.priority == -4
+    assert request.trace_headers == {"traceparent": "sample"}
+    assert request.session_id == "session"
+
+
+def test_python_terminal_tuple_matches_rust_frontend_wire():
+    output = EngineCoreOutput(
+        request_id="rust-request",
+        new_token_ids=[1],
+        finish_reason=FinishReason.STOP,
+        stop_reason=1,
+    )
+    wire = msgspec.msgpack.decode(msgspec.msgpack.encode(output))
+
+    # The Rust decoder reads the reserved pooling slot before finish and stop.
+    assert wire[:7] == ["rust-request", [1], None, None, None, 0, 1]
+    assert wire[14:17] == [None, None, None]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_validation_error_reaches_request_consumer(n: int):
+    output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+    request = EngineCoreRequest(
+        request_id="grammar",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(n=n, max_tokens=2, detokenize=False),
+        arrival_time=0,
+        cache_salt=None,
+        data_parallel_rank=None,
+        external_req_id="grammar",
+    )
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, request.request_id)
+    if n == 1:
+        output_processor.add_request(request, None, queue=queue)
+        failed_id = request.request_id
+        expected_aborts: list[str] = []
+    else:
+        parent = ParentRequest(request)
+        child_ids = []
+        for idx in range(n):
+            child_id, child_params = parent.get_child_info(idx)
+            child_ids.append(child_id)
+            child = EngineCoreRequest(
+                request_id=child_id,
+                prompt_token_ids=[1, 2],
+                mm_features=None,
+                sampling_params=child_params,
+                arrival_time=0,
+                cache_salt=None,
+                data_parallel_rank=None,
+                external_req_id=request.external_req_id,
+            )
+            output_processor.add_request(
+                child, None, parent_req=parent, request_index=idx, queue=queue
+            )
+        failed_id = child_ids[0]
+        expected_aborts = [child_ids[1]]
+
+    result = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                failed_id,
+                [],
+                finish_reason=FinishReason.ERROR,
+                error=RequestError(code="validation_error", message="bad grammar"),
+            )
+        ]
+    )
+
+    assert output_processor.get_num_unfinished_requests() == 0
+    assert result.reqs_to_abort == expected_aborts
+    with pytest.raises(IRWKVValidationError, match="bad grammar"):
+        queue.get_nowait()
 
 
 @pytest.mark.parametrize("abort_by", ["internal", "external"])

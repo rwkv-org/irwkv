@@ -11,13 +11,13 @@ from typing import Any, Final
 
 from fastapi import Request
 from openai.types.responses import (
+    ResponseErrorEvent,
     ResponseOutputItem,
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseStatus,
 )
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
-from pydantic import TypeAdapter
 
 from irwkv import envs
 from irwkv.config.utils import replace
@@ -174,7 +174,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         # FIXME: If enable_store=True, this may cause a memory leak since we
         # never remove events from the store.
         self.event_store: dict[
-            str, tuple[deque[StreamingResponsesResponse], asyncio.Event]
+            str, tuple[deque[StreamingResponsesResponse], asyncio.Event, asyncio.Event]
         ] = {}
 
         self.background_tasks: dict[str, asyncio.Task] = {}
@@ -338,7 +338,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         if isinstance(render_result, ErrorResponse):
             return render_result
         messages = render_result.messages
-        engine_inputs = [render_result.engine_input]
+        engine_input = render_result.engine_input
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:
@@ -346,142 +346,121 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
-        generators: list[AsyncGenerator[ConversationContext, None]] = []
-        lora_request: LoRARequest | None = None
 
         # Only include builtin tools that the request actually asked for.
         # Without this filter, tools registered on the server (e.g. via
         # --tool-server demo) would be available for execution even when
         # the request didn't enable them.
         requested_tool_types = extract_tool_types(request.tools)
-        builtin_tool_list: list[str] = []
-        if self.tool_server is not None:
-            if (
-                self.tool_server.has_tool("browser")
-                and "web_search_preview" in requested_tool_types
-            ):
-                builtin_tool_list.append("browser")
-            if (
-                self.tool_server.has_tool("python")
-                and "code_interpreter" in requested_tool_types
-            ):
-                builtin_tool_list.append("python")
-            if (
-                self.tool_server.has_tool("container")
-                and "container" in requested_tool_types
-            ):
-                builtin_tool_list.append("container")
-
-        if self.tool_server is not None:
-            available_tools = builtin_tool_list
-        else:
-            assert len(builtin_tool_list) == 0
-            available_tools = []
+        available_tools = (
+            [
+                tool
+                for tool, tool_type in (
+                    ("browser", "web_search_preview"),
+                    ("python", "code_interpreter"),
+                    ("container", "container"),
+                )
+                if self.tool_server.has_tool(tool) and tool_type in requested_tool_types
+            ]
+            if self.tool_server is not None
+            else []
+        )
         tokenizer = self.renderer.get_tokenizer()
         chat_template_kwargs = self._effective_chat_template_kwargs(request)
         request_sampling_defaults = self._sampling_defaults_for_request(
             request, chat_template_kwargs
         )
 
-        for engine_input in engine_inputs:
-            maybe_error = self._validate_generator_input(engine_input)
-            if maybe_error is not None:
-                return maybe_error
+        maybe_error = self._validate_generator_input(engine_input)
+        if maybe_error is not None:
+            return maybe_error
 
-            default_max_tokens = get_max_tokens(
-                max_model_len,
-                request.max_output_tokens,
-                self._extract_prompt_len(engine_input),
-                request_sampling_defaults,
-                self.override_max_tokens,
-                truncate_prompt_tokens=(
-                    -1 if request.truncation != "disabled" else None
-                ),
+        default_max_tokens = get_max_tokens(
+            max_model_len,
+            request.max_output_tokens,
+            self._extract_prompt_len(engine_input),
+            request_sampling_defaults,
+            self.override_max_tokens,
+            truncate_prompt_tokens=(-1 if request.truncation != "disabled" else None),
+        )
+
+        sampling_params = request.to_sampling_params(
+            default_max_tokens, request_sampling_defaults
+        )
+
+        trace_headers = (
+            None
+            if raw_request is None
+            else await self._get_trace_headers(raw_request.headers)
+        )
+        session_id = self._get_session_id(request, raw_request)
+
+        response_parser = self._make_response_parser(
+            request, tokenizer, chat_template_kwargs
+        )
+        if response_parser is not None:
+            prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
+            if prompt_token_ids is not None:
+                response_parser.set_prompt_token_ids(prompt_token_ids)
+
+        context: ConversationContext
+        if envs.IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT:
+            # This is a feature in development for parsing
+            # tokens during generation instead of at the end
+            context = ParsableContext(
+                response_messages=messages,
+                tokenizer=tokenizer,
+                parser_cls=self.parser,
+                request=request,
+                response_parser=response_parser,
+                available_tools=available_tools,
+                chat_template=self.chat_template,
+                chat_template_content_format=self.chat_template_content_format,
+                enable_auto_tools=self.enable_auto_tools,
+            )
+        else:
+            context = SimpleContext(
+                response_parser=response_parser,
             )
 
-            sampling_params = request.to_sampling_params(
-                default_max_tokens, request_sampling_defaults
-            )
-
-            trace_headers = (
-                None
-                if raw_request is None
-                else await self._get_trace_headers(raw_request.headers)
-            )
-            session_id = self._get_session_id(request, raw_request)
-
-            response_parser = self._make_response_parser(
-                request, tokenizer, chat_template_kwargs
-            )
-            if response_parser is not None:
-                prompt_token_ids = self._extract_prompt_components(
-                    engine_input
-                ).token_ids
-                if prompt_token_ids is not None:
-                    response_parser.set_prompt_token_ids(prompt_token_ids)
-
-            context: ConversationContext
-            if envs.IRWKV_USE_EXPERIMENTAL_PARSER_CONTEXT:
-                # This is a feature in development for parsing
-                # tokens during generation instead of at the end
-                context = ParsableContext(
-                    response_messages=messages,
-                    tokenizer=tokenizer,
-                    parser_cls=self.parser,
-                    request=request,
-                    response_parser=response_parser,
-                    available_tools=available_tools,
-                    chat_template=self.chat_template,
-                    chat_template_content_format=self.chat_template_content_format,
-                    enable_auto_tools=self.enable_auto_tools,
-                )
-            else:
-                context = SimpleContext(
-                    response_parser=response_parser,
-                )
-
-            reasoning_parser_kwargs = None
+        reasoning_parser_kwargs = None
+        if (
+            context.response_parser is not None
+            and context.response_parser.reasoning_parser is not None
+        ):
+            reasoning_parser_kwargs = {
+                "chat_template_kwargs": chat_template_kwargs,
+            }
             if (
-                context.response_parser is not None
-                and context.response_parser.reasoning_parser is not None
+                isinstance(
+                    struct_out := sampling_params.structured_outputs,
+                    StructuredOutputsParams,
+                )
+                and struct_out.all_non_structural_tag_constraints_none()
             ):
-                reasoning_parser_kwargs = {
-                    "chat_template_kwargs": chat_template_kwargs,
-                }
-                if (
-                    isinstance(
-                        struct_out := sampling_params.structured_outputs,
-                        StructuredOutputsParams,
-                    )
-                    and struct_out.all_non_structural_tag_constraints_none()
-                ):
-                    sampling_params.structured_outputs = replace(
-                        struct_out,
-                        structural_tag=(
-                            context.response_parser.reasoning_parser.prepare_structured_tag(
-                                struct_out.structural_tag, self.tool_server
-                            )
-                        ),
-                    )
-            adapter = self._maybe_get_adapters(request.model)
-            if isinstance(adapter, ErrorResponse):
-                return adapter
-            lora_request = adapter
-            generator = self._generate_with_builtin_tools(
-                request_id=request.request_id,
-                engine_input=engine_input,
-                sampling_params=sampling_params,
-                context=context,
-                priority=self._get_priority(request, raw_request),
-                trace_headers=trace_headers,
-                session_id=session_id,
-                reasoning_parser_kwargs=reasoning_parser_kwargs,
-                lora_request=lora_request,
-            )
-            generators.append(generator)
-
-        assert len(generators) == 1
-        (result_generator,) = generators
+                sampling_params.structured_outputs = replace(
+                    struct_out,
+                    structural_tag=(
+                        context.response_parser.reasoning_parser.prepare_structured_tag(
+                            struct_out.structural_tag, self.tool_server
+                        )
+                    ),
+                )
+        adapter = self._maybe_get_adapters(request.model)
+        if isinstance(adapter, ErrorResponse):
+            return adapter
+        lora_request = adapter
+        result_generator = self._generate_with_builtin_tools(
+            request_id=request.request_id,
+            engine_input=engine_input,
+            sampling_params=sampling_params,
+            context=context,
+            priority=self._get_priority(request, raw_request),
+            trace_headers=trace_headers,
+            session_id=session_id,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            lora_request=lora_request,
+        )
         model_name = self.models.model_name(lora_request)
 
         # Store the input messages.
@@ -986,13 +965,21 @@ class OpenAIServingResponses(GenerateBaseServing):
     ):
         event_deque: deque[StreamingResponsesResponse] = deque()
         new_event_signal = asyncio.Event()
-        self.event_store[request.request_id] = (event_deque, new_event_signal)
+        done_signal = asyncio.Event()
+        self.event_store[request.request_id] = (
+            event_deque,
+            new_event_signal,
+            done_signal,
+        )
         generator = self.responses_stream_generator(request, *args, **kwargs)
         try:
             async for event in generator:
+                if event.type == "error":
+                    await self._mark_background_request_failed(request.request_id)
                 event_deque.append(event)
                 new_event_signal.set()  # Signal new event available
         finally:
+            done_signal.set()
             new_event_signal.set()
 
     async def _run_background_request(
@@ -1001,16 +988,22 @@ class OpenAIServingResponses(GenerateBaseServing):
         *args,
         **kwargs,
     ):
-        response = await self.responses_full_generator(request, *args, **kwargs)
-
+        try:
+            response = await self.responses_full_generator(request, *args, **kwargs)
+        except (GenerationError, IRWKVValidationError):
+            await self._mark_background_request_failed(request.request_id)
+            return
         if isinstance(response, ErrorResponse):
-            # If the request has failed, update the status to "failed".
-            response_id = request.request_id
-            async with self.response_store_lock:
-                stored_response = self.response_store.get(response_id)
-                assert stored_response is not None
-                if stored_response.status not in ("completed", "cancelled"):
-                    stored_response.status = "failed"
+            await self._mark_background_request_failed(request.request_id)
+
+    async def _mark_background_request_failed(self, response_id: str) -> None:
+        async with self.response_store_lock:
+            stored_response = self.response_store.get(response_id)
+            if stored_response is not None and stored_response.status not in (
+                "completed",
+                "cancelled",
+            ):
+                stored_response.status = "failed"
 
     async def responses_background_stream_generator(
         self,
@@ -1024,7 +1017,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 value=response_id,
             )
 
-        event_deque, new_event_signal = self.event_store[response_id]
+        event_deque, new_event_signal, done_signal = self.event_store[response_id]
         start_index = 0 if starting_after is None else starting_after + 1
         current_index = start_index
 
@@ -1035,10 +1028,18 @@ class OpenAIServingResponses(GenerateBaseServing):
             while current_index < len(event_deque):
                 event = event_deque[current_index]
                 yield event
-                if getattr(event, "type", "unknown") == "response.completed":
-                    return
                 current_index += 1
 
+            if done_signal.is_set() or (
+                event_deque
+                and event_deque[-1].type
+                in (
+                    "response.completed",
+                    "response.incomplete",
+                    "error",
+                )
+            ):
+                return
             await new_event_signal.wait()
 
     async def retrieve_responses(
@@ -1247,10 +1248,19 @@ class OpenAIServingResponses(GenerateBaseServing):
                     _increment_sequence_number_and_return,
                 ):
                     yield event_data
-        except GenerationError as e:
-            error_json = self._convert_generation_error_to_streaming_response(e)
+        except (GenerationError, IRWKVValidationError) as error:
+            if isinstance(error, IRWKVValidationError):
+                code, param = "invalid_request_error", error.parameter
+            else:
+                code, param = "server_error", None
             yield _increment_sequence_number_and_return(
-                TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+                ResponseErrorEvent(
+                    type="error",
+                    sequence_number=-1,
+                    code=code,
+                    message=str(error),
+                    param=param,
+                )
             )
             return
 

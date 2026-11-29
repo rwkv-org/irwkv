@@ -126,11 +126,8 @@ pub async fn generate(
     let collected = match raw_stream.collect_output().instrument(request_span.clone()).await {
         Ok(collected) => collected,
         Err(error) => {
-            return server_error!(
-                "failed to collect raw generate response: {}",
-                error.to_report_string()
-            )
-            .into_response();
+            return text_submit_error("failed to collect raw generate response", error.into())
+                .into_response();
         }
     };
 
@@ -251,7 +248,10 @@ async fn generate_chunk_stream(
                     error = %error.as_report(),
                     "raw generate stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(text_submit_error(
+                    "raw generate stream failed",
+                    error.into(),
+                ));
             }
         }
     }
@@ -499,36 +499,28 @@ async fn generate_sse_stream(
 
     while let Some(next) = stream.next().await {
         match next {
-            Ok(chunk) => y.yield_ok(to_sse_event(&chunk)).await,
+            Ok(chunk) => {
+                trace!(?chunk, "generate emitting chunk");
+                let event = Event::default()
+                    .json_data(&chunk)
+                    .expect("generate chunk must serialize to JSON");
+                y.yield_ok(event).await;
+            }
             Err(error) => {
-                y.yield_ok(to_error_sse_event(&error)).await;
+                let response = error.to_error_response();
+                trace!(?response, "generate emitting error");
+                let event = Event::default()
+                    .json_data(response)
+                    .expect("ErrorResponse must serialize to JSON");
+                y.yield_ok(event).await;
                 break;
             }
         }
     }
 
-    y.yield_ok(done_sse_event()).await;
-    Ok(())
-}
-
-fn to_sse_event(chunk: &GenerateStreamResponse) -> Event {
-    trace!(?chunk, "generate emitting chunk");
-    Event::default()
-        .json_data(chunk)
-        .expect("generate chunk must serialize to JSON")
-}
-
-fn to_error_sse_event(error: &ApiError) -> Event {
-    let response = error.to_error_response();
-    trace!(?response, "generate emitting error");
-    Event::default()
-        .json_data(response)
-        .expect("ErrorResponse must serialize to JSON")
-}
-
-fn done_sse_event() -> Event {
     trace!("generate emitting done");
-    Event::default().data("[DONE]")
+    y.yield_ok(Event::default().data("[DONE]")).await;
+    Ok(())
 }
 
 #[cfg(test)]

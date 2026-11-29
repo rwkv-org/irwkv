@@ -5,7 +5,7 @@ import asyncio
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -165,8 +165,6 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
-        # Per-sequence spec-decode accumulator; arrives once (on finish) via
-        # EngineCoreOutput, then attached to this sequence's CompletionOutput.
 
         self.stats = RequestStateStats(arrival_time=arrival_time) if log_stats else None
 
@@ -359,7 +357,7 @@ class RequestState:
             prompt_token_ids=prompt_token_ids,
             prompt_logprobs=prompt_logprobs,
             prompt_token_id_logprobs=prompt_token_id_logprobs,
-            outputs=cast(list[CompletionOutput], outputs),
+            outputs=outputs,
             finished=finished,
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
@@ -460,7 +458,7 @@ class OutputProcessor:
 
     def propagate_error(self, e: Exception):
         """Propagate error to all generate() tasks."""
-        for _, state in self.request_states.items():
+        for state in self.request_states.values():
             assert state.queue is not None
             state.queue.put(e)
 
@@ -620,6 +618,23 @@ class OutputProcessor:
             req_state = self.request_states.get(req_id)
             if req_state is None:
                 # Ignore output for already-aborted request.
+                continue
+
+            if engine_core_output.error is not None and req_state.queue is not None:
+                if req_state.parent_req is not None:
+                    aborted = self.abort_requests(
+                        [req_state.parent_req.request_id], internal=True
+                    )
+                    reqs_to_abort.extend(
+                        aborted
+                        if not engine_core_output.finished
+                        else (rid for rid in aborted if rid != req_id)
+                    )
+                else:
+                    self._finish_request(req_state)
+                    if not engine_core_output.finished:
+                        reqs_to_abort.append(req_id)
+                req_state.queue.put(engine_core_output.error.to_exception())
                 continue
 
             # 1) Compute stats for this iteration.
