@@ -263,9 +263,9 @@ def warmup_kernels(
     verify_batches: list[list[int]] = []
     if warm_mtp:
         start = 0
-        # Exercise both singleton and grouped state-only launches, including
+        # Exercise singleton, ungrouped and grouped state-only launches, and
         # the large-batch DeltaLog paths. Use each warmup request once.
-        for size in (1, 4, 16, 128):
+        for size in (1, 2, 4, 16, 128):
             stop = start + size
             if stop > max(1, num_reqs - 1) or size * verify_width > budget:
                 break
@@ -389,10 +389,10 @@ def warmup_kernels(
     for step_indices, step_spec_flags in decode_steps:
         _run_decode_step(step_indices, step_spec_flags)
 
-    for indices in verify_batches:
+    for batch in verify_batches:
         indices = [
             i
-            for i in indices
+            for i in batch
             if all(
                 not isinstance(spec, MambaSpec)
                 or spec.mamba_cache_mode != "align"
@@ -402,7 +402,7 @@ def warmup_kernels(
         ]
         if indices:
             spec_flags = [True] * len(indices)
-            if num_reqs > 1 and len(indices) * verify_width < budget:
+            if len(batch) == 1 and num_reqs > 1 and verify_width < budget:
                 indices.append(num_reqs - 1)
                 spec_flags.append(False)
             _run_decode_step(indices, spec_flags)
