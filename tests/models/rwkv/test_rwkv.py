@@ -319,15 +319,15 @@ def test_mtp_wkv_commit_matches_single_token_state(state_dtype) -> None:
     layer._spec_wkv_cache[0].copy_(inputs[1:].flatten(2))
     layer._spec_norm_tmix[0].copy_(inputs[1].flatten(1))
     layer._spec_norm_cmix[0].copy_(inputs[2].flatten(1))
-    recurrent(
-        *inputs[:, ::width].contiguous().unbind(),
-        state=main,
-        cu_seqlens=offsets,
-        state_indices=slots,
-        decay_bias=bias,
-        max_seqlen=1,
-    )
-    main.copy_slots_(main, slots, ref)
+    for state_indices in (slots, ref):
+        recurrent(
+            *inputs[:, ::width].contiguous().unbind(),
+            state=main,
+            cu_seqlens=offsets,
+            state_indices=state_indices,
+            decay_bias=bias,
+            max_seqlen=1,
+        )
     ticket = flash.prepare_tmix_wkv7_recurrent_metadata(
         verify_offsets,
         slots,
@@ -838,6 +838,17 @@ def test_align_state_advance_resets_new_request_destination() -> None:
     assert np.array_equal(model_state._state_num_computed_tokens, np.array([32]))
 
 
+def test_mtp_align_state_uses_the_committed_frontier() -> None:
+    model_state = object.__new__(RwkvModelState)
+    model_state._state_num_computed_tokens = np.array([16, 15], dtype=np.int64)
+    model_state._align_verify_slots = (np.array([0]), torch.tensor([0]))
+    model_state.postprocess_state(
+        torch.tensor([0, 1]), torch.tensor([2, 1]), torch.tensor([13, 15])
+    )
+    model_state._apply_align_commit_counts()
+    assert model_state._state_num_computed_tokens.tolist() == [13, 15]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
 def test_align_state_transfer_bounds_workspace_with_overlapping_slots() -> None:
     slots, layers, heads, dim = 16, 8, 2, 64
@@ -1029,6 +1040,32 @@ def test_config_uses_bf16_shift_fp16_wkv_and_full_graph_defaults() -> None:
     assert 1024 in irwkv_config.compilation_config.cudagraph_capture_sizes
     assert 5120 in irwkv_config.compilation_config.cudagraph_capture_sizes
     assert 8192 in irwkv_config.compilation_config.cudagraph_capture_sizes
+
+
+def test_config_clamps_mtp_sidecar_depth_and_keeps_batch_capacity(
+    tmp_path, monkeypatch
+) -> None:
+    model_config = _config()
+    model_config.model_config.model = str(tmp_path)
+    model_config.model_config.hf_config.hidden_size = 128
+    (tmp_path / "mtp.safetensors").touch()
+    (tmp_path / "mtp_config.json").write_text(
+        json.dumps(
+            {
+                "mtp_type": "lightmlp",
+                "mtp_depth": 4,
+                "mtp_loop": True,
+                "hidden_size": 128,
+                "intermediate_size": 448,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "2")
+    RwkvForCausalLMConfig.verify_and_update_config(model_config)
+    assert model_config.model_config.hf_config.mtp_depth == 2
+    assert model_config.scheduler_config.async_scheduling is False
+    assert model_config.scheduler_config.max_num_seqs == 512
 
 
 @pytest.mark.parametrize("architecture", ["RwkvForCausalLM", "LlamaForCausalLM"])

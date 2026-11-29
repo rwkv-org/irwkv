@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import math
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from irwkv import envs
 from irwkv.config.model import PROCESSED_LOGPROBS_MODES
 from irwkv.logger import init_logger
 
@@ -92,8 +92,7 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
     def configure_mtp(model_config: "ModelConfig") -> None:
         config = model_config.hf_config
         available_depth = getattr(config, "mtp_depth", 0)
-        depth_override = os.environ.get("IRWKV_RWKV_MTP_DEPTH")
-        requested_depth = None if depth_override is None else int(depth_override)
+        requested_depth = envs.IRWKV_RWKV_MTP_DEPTH
         if requested_depth is not None and requested_depth < 0:
             raise ValueError("IRWKV_RWKV_MTP_DEPTH must be nonnegative")
         if requested_depth == 0:
