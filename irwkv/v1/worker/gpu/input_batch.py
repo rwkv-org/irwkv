@@ -382,6 +382,7 @@ def _prepare_sampled_tokens_kernel(
     prefill_len_ptr,
     logits_indices_ptr,
     all_token_ids_ptr,
+    spec_verify_mask_ptr,
     all_token_ids_stride,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -394,7 +395,9 @@ def _prepare_sampled_tokens_kernel(
     if seq_len > prefill_len:
         last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
         first_token = query_end - 1
-        if all_token_ids_ptr is not None:
+        if spec_verify_mask_ptr is not None and tl.load(
+            spec_verify_mask_ptr + batch_idx
+        ):
             query_start = tl.load(query_start_loc_ptr + batch_idx)
             first_token = query_start
             offsets = 1 + tl.arange(0, BLOCK_SIZE)
@@ -421,6 +424,7 @@ def prepare_sampled_tokens(
     prefill_len: torch.Tensor,
     all_token_ids: torch.Tensor | None = None,
     spec_depth: int = 0,
+    spec_verify_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_reqs = idx_mapping.shape[0]
     logits_indices = torch.empty(num_reqs, dtype=torch.int64, device=input_ids.device)
@@ -433,6 +437,7 @@ def prepare_sampled_tokens(
         prefill_len,
         logits_indices,
         all_token_ids,
+        spec_verify_mask,
         all_token_ids.stride(0) if all_token_ids is not None else 0,
         BLOCK_SIZE=triton.next_power_of_2(max(spec_depth, 1)),
     )

@@ -209,7 +209,6 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._live_graph_tickets: list[object] = []
         self.mtp_depth = getattr(config, "mtp_depth", 0)
         self._spec_scratch_handle: _FlashRWKVStateHandle | None = None
-        self._spec_zero_handle: _FlashRWKVStateHandle | None = None
         self._spec_wkv_cache: torch.Tensor | None = None
         self._spec_norm_tmix: torch.Tensor | None = None
         self._spec_norm_cmix: torch.Tensor | None = None
@@ -242,8 +241,6 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
             dtype=self.state_dtype,
         )
         self._spec_scratch_handle = self._prepare_state(scratch)
-        if self.state_dtype == torch.float16:
-            self._spec_zero_handle = self._prepare_state(torch.zeros_like(scratch[:1]))
         self._spec_wkv_cache = torch.empty(
             (layers, 5, tokens, channels), device=device, dtype=torch.bfloat16
         )
@@ -362,7 +359,6 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._num_slots = 0
         self._live_graph_tickets.clear()
         self._spec_scratch_handle = None
-        self._spec_zero_handle = None
         self._spec_wkv_cache = None
         self._spec_norm_tmix = None
         self._spec_norm_cmix = None
@@ -413,13 +409,6 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._cmix_shift_pool.index_fill_(1, long_indices, 0)
         if self._wkv_state_pool is not None:
             self._wkv_state_pool.index_fill_(1, long_indices, 0)
-        elif self._spec_zero_handle is not None:
-            ticket = self._prepare_slot_copy_ticket(indices)
-            source = torch.zeros_like(indices)
-            for handle in self._wkv_handles:
-                handle.copy_slots_(
-                    self._spec_zero_handle, source, indices, validated_metadata=ticket
-                )
         else:
             for handle in self._wkv_handles:
                 handle.reset_slots_(indices)
@@ -1335,6 +1324,8 @@ class RwkvForCausalLM(
                 name.replace("mtp.blocks.0.", "mtp.", 1): tensor
                 for name, tensor in load_file(sidecar).items()
             }
+        if not weights:
+            raise ValueError("RWKV LightMTP is enabled but no MTP weights were loaded.")
         loop = DraftLoop.from_state_dict(
             weights,
             self.lm_head.weight[: self.config.vocab_size],
@@ -1359,4 +1350,6 @@ class RwkvForCausalLM(
                     )
             else:
                 self.model._process_embedding_norm()
+        if getattr(self.config, "mtp_depth", 0):
+            self._load_draft_loop()
         self._weights_processed = True

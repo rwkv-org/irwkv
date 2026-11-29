@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -24,6 +25,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         main_stream: torch.cuda.Stream,
         copy_stream: torch.cuda.Stream,
         spec_drafts: tuple[list[str], torch.Tensor] | None = None,
+        on_num_sampled: Callable[[np.ndarray], None] | None = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -32,6 +34,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.spec_drafts = spec_drafts
+        self.on_num_sampled = on_num_sampled
         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
         self.copy_event = torch.cuda.Event(blocking=True)
 
@@ -68,6 +71,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         self.copy_event.synchronize()
+        if self.on_num_sampled is not None:
+            self.on_num_sampled(self.num_sampled_tokens_np)
+            self.on_num_sampled = None
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

@@ -30,6 +30,8 @@ def mtp_eligible(params: SamplingParams, vocab_size: int) -> bool:
         and params.frequency_penalty == 0.0
         and params.repetition_penalty == 1.0
         and params.min_p == 0.0
+        and params.min_tokens == 0
+        and not params.allowed_token_ids
         and (params.top_k <= 0 or params.top_k >= vocab_size)
         and params.num_logprobs is None
         and params.prompt_logprobs is None

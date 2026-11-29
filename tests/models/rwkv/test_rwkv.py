@@ -393,7 +393,9 @@ def test_mtp_7b_workspace_budget(monkeypatch) -> None:
     assert workspace_bytes + one_logits_plane <= 5.2 * 2**30
 
 
-@pytest.mark.parametrize("limit", [None, "max_tokens", "budget", "model_len", "align"])
+@pytest.mark.parametrize(
+    "limit", [None, "max_tokens", "budget", "model_len", "align", "replay"]
+)
 def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
     from tests.v1.core.utils import create_requests, create_scheduler
 
@@ -420,13 +422,15 @@ def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
         scheduler.max_model_len = 18
     elif limit == "align":
         scheduler.need_mamba_block_aligned_split = True
+    elif limit == "replay":
+        request.num_computed_tokens = request.num_tokens - 5
     verify = scheduler.schedule()
     assert verify.spec_verify_req_ids == (
         {request.request_id} if limit is None else set()
     )
     assert request.spec_verify == (limit is None)
     assert verify.num_scheduled_tokens[request.request_id] == (
-        5 if limit is None else 1
+        5 if limit in (None, "replay") else 1
     )
     if limit is None:
         scheduler.update_from_output(
@@ -450,6 +454,8 @@ def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
         {"frequency_penalty": 0.5},
         {"repetition_penalty": 1.1},
         {"min_p": 0.1},
+        {"min_tokens": 1},
+        {"allowed_token_ids": [1, 2]},
         {"top_k": 2},
         {"logprobs": 0},
         {"prompt_logprobs": 0},
@@ -514,8 +520,33 @@ def test_mtp_mixed_batch_preserves_ordinary_sampling_rows() -> None:
     assert last.tolist() == [2, 5, 12]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mtp_prepare_sampled_tokens_preserves_multitoken_replay() -> None:
+    from irwkv.v1.worker.gpu.input_batch import prepare_sampled_tokens
+
+    device = torch.device("cuda")
+    input_ids = torch.tensor([-1] * 5 + list(range(200, 208)), device=device)
+    all_ids = torch.zeros((3, 32), dtype=torch.int32, device=device)
+    all_ids[2, 6:10] = torch.arange(101, 105, device=device)
+    all_ids[0, 16:24] = torch.arange(200, 208, device=device)
+    logits = prepare_sampled_tokens(
+        input_ids,
+        torch.tensor([2, 0], device=device),
+        torch.tensor([[207], [0], [100]], device=device),
+        torch.tensor([0, 5, 13], dtype=torch.int32, device=device),
+        torch.tensor([10, 24], dtype=torch.int32, device=device),
+        torch.tensor([16, 2, 2], dtype=torch.int32, device=device),
+        all_ids,
+        spec_depth=4,
+        spec_verify_mask=torch.tensor([True, False], device=device),
+    )
+    assert input_ids.tolist() == list(range(100, 105)) + list(range(200, 208))
+    assert logits.tolist() == [4, 12]
+
+
 def test_mtp_dispatch_pads_to_the_next_verify_graph(monkeypatch) -> None:
     from irwkv.v1.worker.gpu import cudagraph_utils
+    from irwkv.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 
     monkeypatch.setattr(
         cudagraph_utils,
@@ -538,12 +569,17 @@ def test_mtp_dispatch_pads_to_the_next_verify_graph(monkeypatch) -> None:
         spec_decode_query_len=5,
     )
     manager._graphs_captured = True
-    verify = manager.dispatch(3, 15, uniform_token_count=5, max_query_len=5)
+    verify, _ = dispatch_cg_and_sync_dp(
+        manager, 3, 15, 5, 1, 0, max_query_len=5, spec_verify=True
+    )
     assert (verify.cg_mode, verify.num_reqs, verify.num_tokens) == (
         CUDAGraphMode.FULL,
         4,
         20,
     )
+    replay, _ = dispatch_cg_and_sync_dp(manager, 3, 15, 5, 1, 0, max_query_len=5)
+    assert replay.cg_mode == CUDAGraphMode.FULL
+    assert replay.uniform_token_count is None
     ordinary = manager.dispatch(3, 3, uniform_token_count=1, max_query_len=1)
     assert (ordinary.cg_mode, ordinary.num_reqs, ordinary.num_tokens) == (
         CUDAGraphMode.FULL,
@@ -878,12 +914,16 @@ def test_align_state_advance_resets_new_request_destination() -> None:
 
 def test_mtp_align_state_uses_the_committed_frontier() -> None:
     model_state = object.__new__(RwkvModelState)
+    model_state._align_mode = True
     model_state._state_num_computed_tokens = np.array([16, 15], dtype=np.int64)
-    model_state._align_verify_slots = (np.array([0]), torch.tensor([0]))
-    model_state.postprocess_state(
-        torch.tensor([0, 1]), torch.tensor([2, 1]), torch.tensor([13, 15])
+    batch = SimpleNamespace(
+        spec_verify_rows=np.array([1]),
+        idx_mapping_np=np.array([1, 0]),
+        num_scheduled_tokens=np.array([1, 5]),
     )
-    model_state._apply_align_commit_counts()
+    callback = model_state.align_spec_callback(batch)
+    assert callback is not None
+    callback(np.array([1, 2]))
     assert model_state._state_num_computed_tokens.tolist() == [13, 15]
 
 
@@ -1107,6 +1147,14 @@ def test_config_clamps_mtp_sidecar_depth_and_keeps_batch_capacity(
     assert model_config.scheduler_config.max_num_seqs == 512
 
 
+def test_config_rejects_explicit_mtp_without_weights(tmp_path, monkeypatch) -> None:
+    config = _config()
+    config.model_config.model = str(tmp_path)
+    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "4")
+    with pytest.raises(ValueError, match="requires a checkpoint with MTP weights"):
+        RwkvForCausalLMConfig.verify_and_update_config(config)
+
+
 @pytest.mark.parametrize("architecture", ["RwkvForCausalLM", "LlamaForCausalLM"])
 @pytest.mark.parametrize("explicit", [None, True, False])
 def test_rwkv_prefix_cache_default_preserves_explicit_choice(architecture, explicit):
@@ -1238,6 +1286,98 @@ def test_mtp_loads_hf_checkpoint_with_shared_base_weights() -> None:
     assert torch.equal(
         model.embed_for_mtp(torch.tensor([1, 2])), checkpoint_embedding[1:3]
     )
+
+
+@pytest.fixture(scope="module")
+def tiny_rwkv_mtp_checkpoint(tmp_path_factory):
+    from transformers import RwkvConfig
+    from transformers import RwkvForCausalLM as HFRwkvForCausalLM
+
+    directory = tmp_path_factory.mktemp("rwkv-mtp")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        model = HFRwkvForCausalLM(
+            RwkvConfig(
+                vocab_size=256,
+                hidden_size=128,
+                num_hidden_layers=2,
+                context_length=128,
+                mtp_depth=4,
+            )
+        ).to(torch.bfloat16)
+    model.save_pretrained(directory)
+    return str(directory)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
+@pytest.mark.parametrize("mode", ["eager", "full", "align"])
+def test_mtp_llm_matches_single_token_decode(
+    monkeypatch, irwkv_runner, tiny_rwkv_mtp_checkpoint, mode
+) -> None:
+    from irwkv.v1.core.sched.scheduler import Scheduler
+
+    original = Scheduler.update_from_output
+    observations = []
+
+    def observe(self, scheduled, result):
+        verified = scheduled.spec_verify_req_ids
+        if verified:
+            stats = result.cudagraph_stats
+            observations.append((len(verified) < len(result.req_ids), stats))
+        return original(self, scheduled, result)
+
+    monkeypatch.setattr(Scheduler, "update_from_output", observe)
+    monkeypatch.setenv("IRWKV_ENABLE_V1_MULTIPROCESSING", "0")
+    align = mode == "align"
+    prompts = [{"prompt_token_ids": list(range(i + 1, i + 9))} for i in range(3)]
+    longer = {"prompt_token_ids": list(range(1, 42))}
+    greedy = SamplingParams(
+        temperature=0, max_tokens=18, ignore_eos=True, detokenize=False
+    )
+    ordinary = greedy.clone()
+    ordinary.frequency_penalty = 0.25
+    ordinary.logprobs = 2
+    outputs = []
+    for depth in (0, 4):
+        monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", str(depth))
+        with irwkv_runner(
+            tiny_rwkv_mtp_checkpoint,
+            dtype="bfloat16",
+            max_model_len=128,
+            max_num_batched_tokens=32,
+            max_num_seqs=4,
+            kv_cache_memory_bytes=16 * 2**20,
+            skip_tokenizer_init=True,
+            enable_prefix_caching=align,
+            block_size=16,
+            mamba_cache_mode="align" if align else "none",
+            mamba_ssm_cache_dtype="float32",
+            enforce_eager=mode == "eager",
+            cudagraph_metrics=True,
+            disable_log_stats=False,
+            kernel_config={"enable_jit_warmup": mode != "eager"},
+            compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32]},
+        ) as runner:
+            pure = runner.llm.generate(prompts, greedy, use_tqdm=False)
+            mixed = runner.llm.generate(
+                [*prompts[:2], longer], [greedy, greedy, ordinary], use_tqdm=False
+            )
+            if align:
+                hit = runner.llm.generate([longer], ordinary, use_tqdm=False)[0]
+                assert hit.num_cached_tokens > 0
+                assert hit.outputs[0].token_ids == mixed[-1].outputs[0].token_ids
+            outputs.append(
+                [list(result.outputs[0].token_ids) for result in pure + mixed]
+            )
+
+    assert all(len(tokens) == greedy.max_tokens for tokens in outputs[0])
+    assert outputs[0] == outputs[1]
+    assert any(mixed and stats.runtime_mode == "NONE" for mixed, stats in observations)
+    if mode == "full":
+        assert any(
+            not mixed and stats.runtime_mode == "FULL" and stats.num_paddings > 0
+            for mixed, stats in observations
+        )
 
 
 def test_config_accepts_rwkv_lora() -> None:

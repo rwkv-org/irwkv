@@ -112,7 +112,9 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
             ):
                 raise ValueError("Incompatible RWKV LightMTP sidecar configuration")
             if not weights.is_file():
-                raise FileNotFoundError(weights)
+                raise ValueError(
+                    f"RWKV LightMTP sidecar weights are missing: {weights}"
+                )
             available_depth = sidecar["mtp_depth"]
             config.mtp_intermediate_size = sidecar["intermediate_size"]
             config.mtp_norm_epsilon = sidecar.get("norm_eps")
@@ -121,6 +123,11 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
                     "RWKV LightMTP sidecar depth and width must be positive"
                 )
             config.irwkv_mtp_sidecar = str(weights)
+        if requested_depth and not available_depth:
+            raise ValueError(
+                "IRWKV_RWKV_MTP_DEPTH requires a checkpoint with MTP weights "
+                "or a local LightMTP sidecar."
+            )
         config.mtp_depth = (
             available_depth
             if requested_depth is None

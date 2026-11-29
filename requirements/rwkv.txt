@@ -2,7 +2,7 @@
 # pinned native extension lazily for the visible CUDA architecture.
 
 torch==2.13.0
-transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@2c916df72aa24576ec03556d02f0618d83e095b6
+transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@0b9d81e8af959eb5b0ac99033dbd0a392e23321d
 tokenizers @ git+https://github.com/rwkv-rs/tokenizers-rwkv.git@c5d8dde5ff49c70e4656199d5033a84e03c21b2b#subdirectory=bindings/python
 FlashRWKV2==0.2.0a5
 ninja

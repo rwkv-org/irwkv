@@ -96,7 +96,7 @@ Reference defaults for **G1l** and **G1l-preview** artifacts (`top_k=-1` disable
 ### Profile Selection Precedence
 
 1. **Tools active**: If `tools` are supplied in the request, `tools_generation_config.json` is always selected regardless of `fake_cot_mode`.
-2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/2c916df72aa24576ec03556d02f0618d83e095b6/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
+2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/0b9d81e8af959eb5b0ac99033dbd0a392e23321d/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
 3. **Open Think**: Default when neither condition above applies (`generation_config.json`).
 
 Explicit request sampling fields override the selected profile. Offline `LLM.chat()` and `LLM.enqueue_chat()` apply the exact same profile selection when `sampling_params` is omitted. `min_p` defaults to `0` (disabled); a positive value filters tokens with probability below `min_p` times the highest token probability after applying current penalties and temperature and before Rapid-Sampling applies `top_k` and `top_p`.

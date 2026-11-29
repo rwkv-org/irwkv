@@ -3,7 +3,7 @@
 """MRV2 request state for RWKV recurrent-state lifecycle management."""
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -474,8 +474,6 @@ class RwkvModelState(DefaultModelState):
         self.mtp_speculator = None
         self._mtp_eligible_mask = np.zeros(self.max_num_reqs, dtype=bool)
         self._mtp_verify_slots: torch.Tensor | None = None
-        self._align_verify_slots: tuple[np.ndarray, torch.Tensor] | None = None
-        self._align_commit_counts: tuple[np.ndarray, torch.Tensor] | None = None
         cudagraph_mode = irwkv_config.compilation_config.cudagraph_mode
         self._capture_sampling_graphs = bool(
             cudagraph_mode is not None and cudagraph_mode.has_full_cudagraphs()
@@ -517,7 +515,6 @@ class RwkvModelState(DefaultModelState):
         if self.mtp_speculator is not None:
             from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_eligible
 
-            self._apply_align_commit_counts()
             params = new_req_data.sampling_params
             self._mtp_eligible_mask[req_index] = params is not None and mtp_eligible(
                 params, self._model.config.vocab_size
@@ -632,14 +629,6 @@ class RwkvModelState(DefaultModelState):
 
         num_reqs = input_batch.num_reqs
         req_indices = input_batch.idx_mapping_np[:num_reqs]
-        if self.mtp_depth:
-            self._apply_align_commit_counts()
-            if (verify_rows := input_batch.spec_verify_rows) is not None:
-                slots = req_indices[verify_rows]
-                self._align_verify_slots = (
-                    slots,
-                    self._stage_state_coordinates(slots)[0],
-                )
         computed = self._state_num_computed_tokens[req_indices]
         query_lens = input_batch.num_scheduled_tokens[:num_reqs]
         old_columns = self._state_block_columns[req_indices]
@@ -669,23 +658,17 @@ class RwkvModelState(DefaultModelState):
         self._state_num_computed_tokens[req_indices] = computed + query_lens
         del num_computed_tokens
 
-    def postprocess_state(
-        self,
-        idx_mapping: torch.Tensor,
-        num_sampled: torch.Tensor,
-        num_computed_tokens: torch.Tensor | None = None,
-    ) -> None:
-        if self._align_verify_slots is None:
-            return
-        assert num_computed_tokens is not None
-        slots, device_slots = self._align_verify_slots
-        # AsyncOutput fences this copy before synchronous MTP schedules again.
-        counts = num_computed_tokens[device_slots].to("cpu", non_blocking=True)
-        self._align_commit_counts = (slots, counts)
-        self._align_verify_slots = None
+    def align_spec_callback(
+        self, input_batch: InputBatch
+    ) -> Callable[[np.ndarray], None] | None:
+        rows = input_batch.spec_verify_rows
+        if not self._align_mode or rows is None:
+            return None
+        slots = input_batch.idx_mapping_np[rows]
+        scheduled = input_batch.num_scheduled_tokens[rows]
 
-    def _apply_align_commit_counts(self) -> None:
-        if self._align_commit_counts is not None:
-            slots, counts = self._align_commit_counts
-            self._state_num_computed_tokens[slots] = counts.numpy()
-            self._align_commit_counts = None
+        def apply(num_sampled: np.ndarray) -> None:
+            # Synchronous MTP settles the preceding batch before advancing slots.
+            self._state_num_computed_tokens[slots] -= scheduled - num_sampled[rows]
+
+        return apply

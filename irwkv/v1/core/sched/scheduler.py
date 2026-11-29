@@ -587,7 +587,11 @@ class Scheduler(SchedulerInterface):
             )
             num_spec_tokens = len(request.spec_token_ids)
             if num_spec_tokens:
-                assert num_new_tokens == 1 and not request.spec_verify
+                assert not request.spec_verify
+                if num_new_tokens != 1:
+                    request.spec_token_ids.clear()
+                    num_spec_tokens = 0
+            if num_spec_tokens:
                 num_new_tokens = min(
                     1 + num_spec_tokens, request.max_tokens - request.num_output_tokens
                 )

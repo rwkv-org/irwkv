@@ -1137,11 +1137,16 @@ class GPUModelRunner:
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
         spec_verify_rows = None
+        spec_verify_mask = None
         spec_depth = 0
         if scheduler_output.spec_verify_req_ids:
-            spec_verify_rows = np.flatnonzero(
-                [req_id in scheduler_output.spec_verify_req_ids for req_id in req_ids]
+            verify_mask_np = np.fromiter(
+                (req_id in scheduler_output.spec_verify_req_ids for req_id in req_ids),
+                dtype=bool,
+                count=num_reqs,
             )
+            spec_verify_rows = np.flatnonzero(verify_mask_np)
+            spec_verify_mask = async_tensor_h2d(verify_mask_np, device=self.device)
             assert spec_verify_rows.size == len(scheduler_output.spec_verify_req_ids)
             spec_depth = getattr(self.model_state, "mtp_depth", 0)
             assert spec_depth and np.all(
@@ -1157,6 +1162,7 @@ class GPUModelRunner:
             self.req_states.prefill_len.gpu,
             self.req_states.all_token_ids.gpu if spec_depth else None,
             spec_depth,
+            spec_verify_mask,
         )
 
         fast_prefill = None
@@ -1425,9 +1431,10 @@ class GPUModelRunner:
 
         skip_compiled = False
         verify_reqs = scheduler_output.spec_verify_req_ids
-        eager_verify = bool(verify_reqs) and (
-            len(verify_reqs) != num_reqs or self.dp_size > 1
+        spec_verify = (
+            not dummy_run and bool(verify_reqs) and len(verify_reqs) == num_reqs
         )
+        eager_verify = bool(verify_reqs) and not spec_verify
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -1443,6 +1450,7 @@ class GPUModelRunner:
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
+            spec_verify=spec_verify,
         )
 
         if batch_desc.num_tokens == 0:
@@ -1800,18 +1808,7 @@ class GPUModelRunner:
             cudagraph_stats=cudagraph_stats,
         )
 
-        postprocess_args = (
-            input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
-            num_sampled,
-            num_rejected,
-            input_batch.query_start_loc,
-        )
-        if input_batch.spec_verify_rows is not None:
-            # Fence the accepted align-mode state frontier with the output copy.
-            self.postprocess_sampled(*postprocess_args)
-
-        # Start the async output copy before updating ordinary request states.
+        # Start the async output copy before updating request states.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -1819,10 +1816,20 @@ class GPUModelRunner:
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
             spec_drafts=None if drafts is None else (drafts[0], drafts[2]),
+            on_num_sampled=(
+                None
+                if rwkv_mtp_state is None
+                else rwkv_mtp_state.align_spec_callback(input_batch)
+            ),
         )
 
-        if input_batch.spec_verify_rows is None:
-            self.postprocess_sampled(*postprocess_args)
+        self.postprocess_sampled(
+            input_batch.idx_mapping,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            input_batch.query_start_loc,
+        )
         if drafts is not None:
             from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_finish_step
 

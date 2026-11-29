@@ -480,13 +480,11 @@ class CudaGraphManager:
         uniform_token_count: int | None,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        spec_verify: bool = False,
     ) -> BatchExecutionDescriptor:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
         if self._graphs_captured and num_tokens > 0:
-            if (
-                self.spec_decode_query_len is not None
-                and uniform_token_count == self.spec_decode_query_len
-            ):
+            if spec_verify:
                 candidates = self._spec_capture_descs
             else:
                 candidates = self._candidates.get(num_tokens, [])
