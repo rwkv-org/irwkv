@@ -205,6 +205,7 @@ def warmup_kernels(
     decode_query_len = model_runner.decode_query_len
     mtp_depth = getattr(model_runner.model_state, "mtp_depth", 0)
     verify_width = mtp_depth + 1
+    budget = model_runner.scheduler_config.max_num_batched_tokens
     # Use decode_query_len + 1 tokens so the prefill batch's per-request query
     # length exceeds decode_query_len, preventing it from being misclassified as
     # a uniform decode batch.
@@ -230,7 +231,7 @@ def warmup_kernels(
     kv_cache_specs = [g.kv_cache_spec for g in kv_cache_groups]
     warm_mtp = bool(mtp_depth) and (
         decode_len + verify_width < model_runner.max_model_len
-        and verify_width <= model_runner.scheduler_config.max_num_batched_tokens
+        and verify_width <= budget
     )
     if warm_mtp:
         decode_len += verify_width
@@ -240,8 +241,7 @@ def warmup_kernels(
 
     num_reqs = min(
         model_runner.scheduler_config.max_num_seqs,
-        model_runner.scheduler_config.max_num_batched_tokens
-        // max(prompt_len, decode_query_len),
+        budget // max(prompt_len, decode_query_len),
     )
     block_tables = getattr(model_runner, "block_tables", None)
     null_blocks = block_tables is not None and (
@@ -260,6 +260,18 @@ def warmup_kernels(
     # SamplingParams exercising all sampling features.
     sampling_params = SamplingParams.for_sampler_warmup()
     greedy_params = SamplingParams(temperature=0.0) if warm_mtp else sampling_params
+    verify_batches: list[list[int]] = []
+    if warm_mtp:
+        start = 0
+        # Exercise both singleton and grouped state-only launches, including
+        # the large-batch DeltaLog paths. Use each warmup request once.
+        for size in (1, 4, 16, 128):
+            stop = start + size
+            if stop > max(1, num_reqs - 1) or size * verify_width > budget:
+                break
+            verify_batches.append(list(range(start, stop)))
+            start = stop
+    verify_indices = {i for batch in verify_batches for i in batch}
     # Assign distinct block IDs per request per group. 0 null block, start from 1.
     next_block_id = 1
 
@@ -278,7 +290,7 @@ def warmup_kernels(
             Request(
                 req_ids[i],
                 prompt_token_ids,
-                greedy_params if i == 0 else sampling_params,
+                greedy_params if i in verify_indices else sampling_params,
                 mm_features=warmup_mm_features,
             ),
             block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
@@ -377,21 +389,23 @@ def warmup_kernels(
     for step_indices, step_spec_flags in decode_steps:
         _run_decode_step(step_indices, step_spec_flags)
 
-    if warm_mtp:
-        verify_start = req_computed[0]
-        if all(
-            not isinstance(spec, MambaSpec)
-            or spec.mamba_cache_mode != "align"
-            or verify_start % spec.block_size + verify_width <= spec.block_size
-            for spec in kv_cache_specs
-        ):
-            if (
-                num_reqs > 1
-                and verify_width < model_runner.scheduler_config.max_num_batched_tokens
-            ):
-                _run_decode_step([0, 1], [True, False])
-            else:
-                _run_decode_step([0], [True])
+    for indices in verify_batches:
+        indices = [
+            i
+            for i in indices
+            if all(
+                not isinstance(spec, MambaSpec)
+                or spec.mamba_cache_mode != "align"
+                or req_computed[i] % spec.block_size + verify_width <= spec.block_size
+                for spec in kv_cache_specs
+            )
+        ]
+        if indices:
+            spec_flags = [True] * len(indices)
+            if num_reqs > 1 and len(indices) * verify_width < budget:
+                indices.append(num_reqs - 1)
+                spec_flags.append(False)
+            _run_decode_step(indices, spec_flags)
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()

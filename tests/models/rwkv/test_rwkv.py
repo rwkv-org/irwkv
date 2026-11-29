@@ -525,7 +525,9 @@ def test_mtp_prepare_sampled_tokens_preserves_multitoken_replay() -> None:
     from irwkv.v1.worker.gpu.input_batch import prepare_sampled_tokens
 
     device = torch.device("cuda")
-    input_ids = torch.tensor([-1] * 5 + list(range(200, 208)), device=device)
+    input_ids = torch.tensor(
+        [-1] * 5 + list(range(200, 208)), dtype=torch.int32, device=device
+    )
     all_ids = torch.zeros((3, 32), dtype=torch.int32, device=device)
     all_ids[2, 6:10] = torch.arange(101, 105, device=device)
     all_ids[0, 16:24] = torch.arange(200, 208, device=device)
@@ -819,6 +821,7 @@ def test_tensorized_embedding_norm_state(
     outer = object.__new__(RwkvForCausalLM)
     torch.nn.Module.__init__(outer)
     outer.model = model
+    outer.config = model.config
 
     if saved_folded and enable_prompt_embeds:
         with pytest.raises(ValueError, match="Reserialize"):
@@ -1259,9 +1262,11 @@ def _single_rank(monkeypatch, default_irwkv_config):
 
 
 @pytest.mark.usefixtures("_single_rank")
+@pytest.mark.parametrize("tensorized", [False, True])
 @torch.inference_mode()
-def test_mtp_loads_hf_checkpoint_with_shared_base_weights() -> None:
+def test_mtp_loads_with_shared_base_weights(tmp_path, tensorized) -> None:
     from flashrwkv2.mtp import DraftLoop
+    from safetensors.torch import save_file
     from transformers.models.rwkv.modeling_rwkv import RwkvMTP
 
     config = _tiny_model_irwkv_config(None)
@@ -1272,12 +1277,17 @@ def test_mtp_loads_hf_checkpoint_with_shared_base_weights() -> None:
     model = RwkvForCausalLM(irwkv_config=config)
     embedding = model.model.embed_tokens.weight
     checkpoint_embedding = torch.ones_like(embedding)
-    weights = [("model.embed_tokens.weight", checkpoint_embedding)]
-    weights.extend(
-        (f"mtp.{name}", t) for name, t in pretrained_mtp.state_dict().items()
-    )
-    model.load_weights(weights)
-    model.process_weights_after_loading()
+    weights = {f"mtp.{name}": t for name, t in pretrained_mtp.state_dict().items()}
+    if tensorized:
+        hf_config.irwkv_mtp_sidecar = str(tmp_path / "mtp.safetensors")
+        save_file(weights, hf_config.irwkv_mtp_sidecar)
+        embedding.copy_(checkpoint_embedding)
+        model.process_weights_after_tensorizer_loading()
+    else:
+        model.load_weights(
+            [("model.embed_tokens.weight", checkpoint_embedding), *weights.items()]
+        )
+        model.process_weights_after_loading()
 
     assert isinstance(model.draft_loop, DraftLoop)
     assert model.draft_loop.depth == hf_config.mtp_depth

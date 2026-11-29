@@ -1447,7 +1447,9 @@ class GPUModelRunner:
             need_eager=is_profile or skip_compiled or eager_verify,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not verify_reqs
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             spec_verify=spec_verify,

@@ -1345,8 +1345,8 @@ class RwkvForCausalLM(
             if self.model._embedding_norm_folded:
                 if not self.model._fold_embedding_norm:
                     raise ValueError(
-                        "Tensorized model was saved without prompt embeddings enabled. "
-                        "Reserialize it with prompt embeddings enabled."
+                        "Tensorized model uses a folded embedding. Reserialize it "
+                        "with prompt embeddings or LightMTP enabled."
                     )
             else:
                 self.model._process_embedding_norm()
