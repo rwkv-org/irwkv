@@ -227,6 +227,10 @@ class StructuredOutputManager:
                         validation.__cause__, (MemoryError, AssertionError)
                     ):
                         raise
+                except ValueError as validation:
+                    raise IRWKVValidationError(str(validation)) from validation
+                except Exception:
+                    pass
             logger.exception(
                 "Failed to compile grammar for request %s", request.request_id
             )
@@ -244,11 +248,6 @@ class StructuredOutputManager:
                 # reset the relevant part of the bitmask for consequent
                 # requests here.
                 self._grammar_bitmask[index].fill_(self._full_mask)
-
-    def _async_submit_fill_bitmask(
-        self, batch: list[tuple[StructuredOutputGrammar, int, bool]]
-    ) -> Future:
-        return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
 
     def _get_constraint_bounds(
         self,
@@ -303,19 +302,15 @@ class StructuredOutputManager:
         # TODO: Build a read-only Sequence view over all_token_ids
         # instead of copying the entire all_token_ids into input_ids.
         if tokens_committed:
-            if not tokens or not reasoner.is_reasoning_end_streaming(
-                request.all_token_ids, tokens
-            ):
+            if not reasoner.is_reasoning_end_streaming(request.all_token_ids, tokens):
                 return ConstraintBounds(num_tokens + 1, num_tokens + 1)
-
             input_ids = request.all_token_ids.copy()
-            delta_ids = list(tokens)
         else:
             input_ids = request.all_token_ids.copy()
             input_ids.extend(tokens)
             if not reasoner.is_reasoning_end_streaming(input_ids, tokens):
                 return ConstraintBounds(num_tokens + 1, num_tokens + 1)
-            delta_ids = list(tokens)
+        delta_ids = list(tokens)
 
         for i in range(num_tokens - 1, 0, -1):
             input_ids.pop()
@@ -376,7 +371,9 @@ class StructuredOutputManager:
             )
             batch.append((grammar, index, apply_bitmask))
             if parallel and len(batch) == self.fill_bitmask_parallel_batch_size:
-                promises.append(self._async_submit_fill_bitmask(batch))
+                promises.append(
+                    self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
+                )
                 batch = []
         if batch:
             self._fill_bitmasks(batch)

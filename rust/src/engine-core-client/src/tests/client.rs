@@ -2753,6 +2753,7 @@ fn python_msgpack_fixtures_match_rust_encoding() {
         lines.next().expect("missing MultiConnector stats fixture line");
     let ready_response_hex = lines.next().expect("missing ready response fixture line");
     let extended_outputs_hex = lines.next().expect("missing extended outputs fixture line");
+    let error_outputs_hex = lines.next().expect("missing error outputs fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -2844,6 +2845,21 @@ fn python_msgpack_fixtures_match_rust_encoding() {
     assert_eq!(
         decode_engine_core_outputs(&extended_frames).unwrap(),
         decoded_outputs
+    );
+    let error_frames = [bytes::Bytes::from(hex::decode(error_outputs_hex).unwrap())];
+    let decoded_error_outputs = decode_engine_core_outputs(&error_frames).unwrap();
+    let error_output = &decoded_error_outputs.as_request_batch().unwrap().outputs[0];
+    assert_eq!(
+        error_output.finish_reason,
+        Some(EngineCoreFinishReason::Error)
+    );
+    assert_eq!(
+        error_output.error.as_deref(),
+        Some(&crate::protocol::output::RequestError {
+            code: "validation_error".to_string(),
+            message: "bad grammar".to_string(),
+            retryable: false,
+        })
     );
     expect_test::expect![[r#"
         RequestBatch(

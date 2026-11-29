@@ -202,7 +202,7 @@ class GuidanceBackend(StructuredOutputBackend):
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
     ) -> StructuredOutputGrammar:
-        self.serialized_grammar = serialize_guidance_grammar(
+        serialized_grammar = serialize_guidance_grammar(
             request_type,
             grammar_spec,
             self.disable_any_whitespace,
@@ -211,7 +211,7 @@ class GuidanceBackend(StructuredOutputBackend):
 
         ll_matcher = llguidance.LLMatcher(
             self.ll_tokenizer,
-            self.serialized_grammar,
+            serialized_grammar,
             log_level=int(os.environ.get("LLGUIDANCE_LOG_LEVEL", "1")),
         )
 
@@ -282,12 +282,7 @@ class GuidanceGrammar(StructuredOutputGrammar):
 
         Returns the prefix list of tokens that are accepted by the parser.
         """
-        if len(tokens) == 0:
-            return []
-        if self.ll_matcher.is_stopped():
-            return []
-
-        if len(tokens) == 0:
+        if not tokens or self.ll_matcher.is_stopped():
             return []
 
         num_tokens = self.ll_matcher.validate_tokens(tokens)
@@ -323,69 +318,52 @@ def serialize_guidance_grammar(
     disable_any_whitespace: bool = False,
     disable_additional_properties: bool = False,
 ) -> str:
-    def _process_schema(
-        grammar_spec: str | dict[str, Any],
-    ) -> str:
+    defaults = {"whitespace_flexible": not disable_any_whitespace}
+
+    def _process_schema(schema: str | dict[str, Any]) -> str:
         if disable_additional_properties:
-            grammar_spec = process_for_additional_properties(grammar_spec)
-        return llguidance.LLMatcher.grammar_from_json_schema(
-            grammar_spec,
-            defaults={
-                "whitespace_flexible": not disable_any_whitespace,
-            },
-        )
+            schema = process_for_additional_properties(schema)
+        return llguidance.LLMatcher.grammar_from_json_schema(schema, defaults=defaults)
 
     if request_type == StructuredOutputOptions.JSON:
         return _process_schema(grammar_spec)
-    elif request_type == StructuredOutputOptions.JSON_OBJECT:
+    if request_type == StructuredOutputOptions.JSON_OBJECT:
         return llguidance.LLMatcher.grammar_from_json_schema(
-            '{"type": "object"}',
-            defaults={
-                "whitespace_flexible": not disable_any_whitespace,
-            },
+            '{"type": "object"}', defaults=defaults
         )
-    else:
-        if request_type == StructuredOutputOptions.REGEX:
-            tp = "regex"
-        elif request_type == StructuredOutputOptions.GRAMMAR:
-            tp = "grammar"
-        elif request_type == StructuredOutputOptions.CHOICE:
-            tp = "choice"
-        elif request_type == StructuredOutputOptions.STRUCTURAL_TAG:
-            if isinstance(grammar_spec, str):
-                s_tag = json.loads(grammar_spec)
-            else:
-                s_tag = grammar_spec
-            triggers: list[str] = s_tag["triggers"]
-            tags: list[llguidance.StructTag] = []
-            for s in s_tag["structures"]:
-                begin: str = s["begin"]
-                trig = next((t for t in triggers if begin.startswith(t)), None)
-                if trig is None:
-                    raise IRWKVValidationError(
-                        f"Trigger {begin} not found in triggers {triggers}"
-                    )
-                tags.append(
-                    llguidance.StructTag(
-                        trigger=trig,
-                        begin=s["begin"],
-                        grammar=_process_schema(s["schema"]),
-                        end=s["end"],
-                    )
-                )
-            if not tags:
+    if request_type in (
+        StructuredOutputOptions.REGEX,
+        StructuredOutputOptions.GRAMMAR,
+        StructuredOutputOptions.CHOICE,
+    ):
+        return llguidance.grammar_from(request_type.name.lower(), grammar_spec)
+    if request_type == StructuredOutputOptions.STRUCTURAL_TAG:
+        s_tag = (
+            json.loads(grammar_spec) if isinstance(grammar_spec, str) else grammar_spec
+        )
+        triggers: list[str] = s_tag["triggers"]
+        tags: list[llguidance.StructTag] = []
+        for s in s_tag["structures"]:
+            begin: str = s["begin"]
+            trig = next((t for t in triggers if begin.startswith(t)), None)
+            if trig is None:
                 raise IRWKVValidationError(
-                    "No structural tags found in the grammar spec."
+                    f"Trigger {begin} not found in triggers {triggers}"
                 )
-            return llguidance.StructTag.to_grammar(tags)
-        else:
-            logger.error(
-                "Validation should have already occurred. Please file an issue."
+            tags.append(
+                llguidance.StructTag(
+                    trigger=trig,
+                    begin=begin,
+                    grammar=_process_schema(s["schema"]),
+                    end=s["end"],
+                )
             )
-            raise ValueError(
-                f"grammar is not of valid supported types. ({request_type!s})"
-            )
-        return llguidance.grammar_from(tp, grammar_spec)
+        if not tags:
+            raise IRWKVValidationError("No structural tags found in the grammar spec.")
+        return llguidance.StructTag.to_grammar(tags)
+
+    logger.error("Validation should have already occurred. Please file an issue.")
+    raise ValueError(f"grammar is not of valid supported types. ({request_type!s})")
 
 
 def validate_guidance_grammar(

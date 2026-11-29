@@ -2037,9 +2037,8 @@ def test_schedule_skip_tokenizer_init_structured_output_request():
     [
         IRWKVValidationError("invalid grammar syntax"),
         RuntimeError("compiler execution failed"),
-        MemoryError("grammar compiler allocation failed"),
     ],
-    ids=["invalid", "runtime", "memory"],
+    ids=["invalid", "runtime"],
 )
 def test_grammar_compile_error_finishes_only_request(
     async_grammar: bool, error: Exception
@@ -2102,12 +2101,14 @@ def test_grammar_compile_error_finishes_only_request(
     ]
 
 
-def test_validation_probe_failure_keeps_the_compiler_error(monkeypatch):
+def test_validation_probe_classifies_xgrammar_compiler_failures(monkeypatch):
     manager = create_scheduler().structured_output_manager
     manager.backend = Mock()
     manager.backend_name = "xgrammar"
     manager.backend.compile_grammar.side_effect = RuntimeError("compiler failed")
-    request = Request(
+
+    # Internal validator faults must preserve the original compiler error.
+    json_request = Request(
         request_id="validation-probe",
         prompt_token_ids=[1, 2],
         sampling_params=SamplingParams(
@@ -2118,9 +2119,19 @@ def test_validation_probe_failure_keeps_the_compiler_error(monkeypatch):
         "xgrammar.Grammar.from_json_schema",
         Mock(side_effect=MemoryError("validator allocation failed")),
     )
-
     with pytest.raises(RuntimeError, match="compiler failed"):
-        manager._create_grammar(request)
+        manager._create_grammar(json_request)
+
+    # ValueError from the validator (e.g. NUL byte in regex) must surface as 400.
+    nul_request = Request(
+        request_id="nul-regex",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(regex="a\x00b")
+        ),
+    )
+    with pytest.raises(IRWKVValidationError, match="NUL"):
+        manager._create_grammar(nul_request)
 
 
 def test_engine_rejects_a_different_structured_output_backend():

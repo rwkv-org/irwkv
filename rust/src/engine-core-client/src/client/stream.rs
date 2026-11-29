@@ -182,10 +182,19 @@ impl Stream for EngineCoreOutputStream {
                                 })));
                             }
                             if output.finish_reason == Some(EngineCoreFinishReason::Error) {
-                                error!(
-                                    self.request_id,
-                                    "request failed with an internal error during generation"
-                                );
+                                if let Some(error) = output.error.as_deref() {
+                                    error!(
+                                        self.request_id,
+                                        code = %error.code,
+                                        message = %error.message,
+                                        "request failed with an internal error during generation"
+                                    );
+                                } else {
+                                    error!(
+                                        self.request_id,
+                                        "request failed with an internal error during generation"
+                                    );
+                                }
                             }
                             debug!(self.request_id, "request completed via final output");
                         }

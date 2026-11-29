@@ -625,39 +625,28 @@ async fn chat_completion_sse_stream(
 
     while let Some(next) = stream.next().await {
         match next {
-            Ok(chunk) => y.yield_ok(to_sse_event(&chunk)).await,
+            Ok(chunk) => {
+                trace!(?chunk, "chat completion emitting chunk");
+                let event = Event::default()
+                    .json_data(&chunk)
+                    .expect("ChatCompletionStreamResponse must serialize to JSON");
+                y.yield_ok(event).await;
+            }
             Err(error) => {
-                y.yield_ok(to_error_sse_event(&error)).await;
+                let response = error.to_error_response();
+                trace!(?response, "chat completion emitting error");
+                let event = Event::default()
+                    .json_data(response)
+                    .expect("ErrorResponse must serialize to JSON");
+                y.yield_ok(event).await;
                 break;
             }
         }
     }
 
-    y.yield_ok(done_sse_event()).await;
-    Ok(())
-}
-
-/// Serialize one OpenAI chunk payload into one SSE `data:` event.
-fn to_sse_event(chunk: &ChatCompletionStreamResponse) -> Event {
-    trace!(?chunk, "chat completion emitting chunk");
-    Event::default()
-        .json_data(chunk)
-        .expect("ChatCompletionStreamResponse must serialize to JSON")
-}
-
-/// Serialize one OpenAI error payload into one SSE `data:` event.
-fn to_error_sse_event(error: &ApiError) -> Event {
-    let response = error.to_error_response();
-    trace!(?response, "chat completion emitting error");
-    Event::default()
-        .json_data(response)
-        .expect("ErrorResponse must serialize to JSON")
-}
-
-/// Build the terminal OpenAI SSE sentinel event.
-fn done_sse_event() -> Event {
     trace!("chat completion emitting done");
-    Event::default().data("[DONE]")
+    y.yield_ok(Event::default().data("[DONE]")).await;
+    Ok(())
 }
 
 /// Build the initial assistant-role SSE chunk required by the OpenAI streaming
@@ -851,76 +840,50 @@ mod tests {
     }
 
     #[test]
-    fn text_chunk_uses_content_only_delta() {
+    fn block_delta_chunk_populates_matching_field() {
         let envelope = stream_envelope();
-        let chunk = block_delta_chunk(&envelope, AssistantBlockKind::Text, "hello".to_string());
-        assert_eq!(chunk.choices[0].delta.role, None);
-        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hello"));
-        assert_eq!(chunk.choices[0].delta.reasoning, None);
-    }
+        let text = block_delta_chunk(&envelope, AssistantBlockKind::Text, "hello".to_string());
+        assert_eq!(text.choices[0].delta.role, None);
+        assert_eq!(text.choices[0].delta.content.as_deref(), Some("hello"));
+        assert_eq!(text.choices[0].delta.reasoning, None);
 
-    #[test]
-    fn reasoning_chunk_uses_reasoning_only_delta() {
-        let envelope = stream_envelope();
-        let chunk = block_delta_chunk(
+        let reasoning = block_delta_chunk(
             &envelope,
             AssistantBlockKind::Reasoning,
             "thinking".to_string(),
         );
-        assert_eq!(chunk.choices[0].delta.role, None);
-        assert_eq!(chunk.choices[0].delta.content, None);
+        assert_eq!(reasoning.choices[0].delta.role, None);
+        assert_eq!(reasoning.choices[0].delta.content, None);
         assert_eq!(
-            chunk.choices[0].delta.reasoning.as_deref(),
+            reasoning.choices[0].delta.reasoning.as_deref(),
             Some("thinking")
         );
     }
 
     #[test]
-    fn final_chunk_maps_stop_finish_reason_and_stop_reason() {
+    fn final_chunk_maps_finish_reasons() {
         let envelope = stream_envelope();
-        let chunk = final_chunk(
-            &envelope,
-            FinishReason::Stop(Some(StopReason::Text("stop".to_string()))),
-            false,
-        )
-        .expect("finish reason is valid");
+        for (reason, has_tool_calls, expected_reason, expected_stop) in [
+            (
+                FinishReason::Stop(Some(StopReason::Text("stop".to_string()))),
+                false,
+                "stop",
+                Some(json!("stop")),
+            ),
+            (FinishReason::Length, false, "length", None),
+            (FinishReason::Abort, false, "abort", None),
+            (FinishReason::stop_eos(), true, "tool_calls", None),
+        ] {
+            let chunk =
+                final_chunk(&envelope, reason, has_tool_calls).expect("finish reason is valid");
+            assert_eq!(
+                chunk.choices[0].finish_reason.as_deref(),
+                Some(expected_reason)
+            );
+            assert_eq!(chunk.choices[0].stop_reason, expected_stop);
+        }
 
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("stop"));
-        assert_eq!(chunk.choices[0].stop_reason, Some(json!("stop")));
-    }
-
-    #[test]
-    fn final_chunk_maps_length_finish_reason() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::Length, false)
-            .expect("finish reason is valid");
-
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
-        assert_eq!(chunk.choices[0].stop_reason, None);
-    }
-
-    #[test]
-    fn final_chunk_maps_abort_finish_reason() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::Abort, false)
-            .expect("abort is a valid finish reason");
-
-        assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("abort"));
-        assert_eq!(chunk.choices[0].stop_reason, None);
-    }
-
-    #[test]
-    fn final_chunk_rejects_error_finish_reason() {
-        assert!(final_chunk(&stream_envelope(), FinishReason::Error, false).is_err());
-    }
-
-    #[test]
-    fn final_chunk_maps_stop_to_tool_calls_when_tool_calls_were_streamed() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::stop_eos(), true)
-            .expect("finish reason is valid");
-
-        assert_eq!(
-            chunk.choices[0].finish_reason.as_deref(),
-            Some("tool_calls")
-        );
+        assert!(final_chunk(&envelope, FinishReason::Error, false).is_err());
     }
 
     #[tokio::test]

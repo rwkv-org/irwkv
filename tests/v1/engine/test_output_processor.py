@@ -29,6 +29,7 @@ from irwkv.v1.engine.output_processor import (
     RequestOutputCollector,
     RequestState,
 )
+from irwkv.v1.engine.parallel_sampling import ParentRequest
 from irwkv.v1.metrics.stats import IterationStats, PrefillStats
 from irwkv.v1.outputs import SamplingMaskLists
 from tests.v1.engine.utils import (
@@ -1187,25 +1188,50 @@ def test_python_terminal_tuple_matches_rust_frontend_wire():
     assert wire[14:17] == [None, None, None]
 
 
-def test_validation_error_reaches_request_consumer():
+@pytest.mark.parametrize("n", [1, 2])
+def test_validation_error_reaches_request_consumer(n: int):
     output_processor = OutputProcessor(tokenizer=None, log_stats=False)
     request = EngineCoreRequest(
         request_id="grammar",
         prompt_token_ids=[1, 2],
         mm_features=None,
-        sampling_params=SamplingParams(max_tokens=2, detokenize=False),
+        sampling_params=SamplingParams(n=n, max_tokens=2, detokenize=False),
         arrival_time=0,
         cache_salt=None,
         data_parallel_rank=None,
         external_req_id="grammar",
     )
     queue = RequestOutputCollector(RequestOutputKind.DELTA, request.request_id)
-    output_processor.add_request(request, None, queue=queue)
+    if n == 1:
+        output_processor.add_request(request, None, queue=queue)
+        failed_id = request.request_id
+        expected_aborts: list[str] = []
+    else:
+        parent = ParentRequest(request)
+        child_ids = []
+        for idx in range(n):
+            child_id, child_params = parent.get_child_info(idx)
+            child_ids.append(child_id)
+            child = EngineCoreRequest(
+                request_id=child_id,
+                prompt_token_ids=[1, 2],
+                mm_features=None,
+                sampling_params=child_params,
+                arrival_time=0,
+                cache_salt=None,
+                data_parallel_rank=None,
+                external_req_id=request.external_req_id,
+            )
+            output_processor.add_request(
+                child, None, parent_req=parent, request_index=idx, queue=queue
+            )
+        failed_id = child_ids[0]
+        expected_aborts = [child_ids[1]]
 
-    output_processor.process_outputs(
+    result = output_processor.process_outputs(
         [
             EngineCoreOutput(
-                "grammar",
+                failed_id,
                 [],
                 finish_reason=FinishReason.ERROR,
                 error=RequestError(code="validation_error", message="bad grammar"),
@@ -1214,6 +1240,7 @@ def test_validation_error_reaches_request_consumer():
     )
 
     assert output_processor.get_num_unfinished_requests() == 0
+    assert result.reqs_to_abort == expected_aborts
     with pytest.raises(IRWKVValidationError, match="bad grammar"):
         queue.get_nowait()
 

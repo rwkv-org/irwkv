@@ -515,13 +515,6 @@ class EngineCore:
         iteration_details.elapsed_ms = (time.monotonic() - start_time) * 1000
         self._iteration_index = iteration_index + 1
 
-    def _make_iteration_details_stats(
-        self, iteration_details: SchedulerIterationDetails
-    ) -> SchedulerStats:
-        stats = self.scheduler.make_stats() or SchedulerStats()
-        stats.iteration_details = iteration_details
-        return stats
-
     def _attach_iteration_details(
         self,
         outputs: dict[int, EngineCoreOutputs],
@@ -533,9 +526,8 @@ class EngineCore:
         if (eco := next(iter(outputs.values()), None)) is None:
             outputs[0] = eco = EngineCoreOutputs()
         if eco.scheduler_stats is None:
-            eco.scheduler_stats = self._make_iteration_details_stats(iteration_details)
-        else:
-            eco.scheduler_stats.iteration_details = iteration_details
+            eco.scheduler_stats = self.scheduler.make_stats() or SchedulerStats()
+        eco.scheduler_stats.iteration_details = iteration_details
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer new prefills this step (DP prefill balancing).
@@ -1861,7 +1853,9 @@ class EngineCoreProc(EngineCore):
         logger.exception(
             "Unexpected error pre-processing request %s", request.request_id
         )
-        self._send_error_outputs_to_client([request.request_id], request.client_index)
+        self._send_finish_outputs_to_client(
+            [request.request_id], request.client_index, FinishReason.ERROR
+        )
 
     def pause_scheduler(
         self, mode: PauseMode = "abort", clear_cache: bool = True
@@ -1931,18 +1925,13 @@ class EngineCoreProc(EngineCore):
             )
             for req_id in req_ids
         ]
-        eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
+        eco = EngineCoreOutputs(finished_requests=set(req_ids), outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
 
     def _send_abort_outputs_to_client(
         self, req_ids: list[str], client_index: int
     ) -> None:
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ABORT)
-
-    def _send_error_outputs_to_client(
-        self, req_ids: list[str], client_index: int
-    ) -> None:
-        self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
         # TODO(nick) this will be moved inside the scheduler

@@ -447,22 +447,9 @@ pub fn decode_engine_core_outputs(frames: &[Bytes]) -> Result<EngineCoreOutputs>
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn request_error_decodes_python_named_fields() {
-        let payload = serde_json::json!({
-            "code": "validation_error", "message": "bad grammar", "retryable": false
-        });
-        let wire = rmp_serde::to_vec_named(&payload).unwrap();
-        let error: super::RequestError = rmp_serde::from_slice(&wire).unwrap();
-        assert!(error.is_validation_error());
-        assert_eq!(error.message, "bad grammar");
-        assert!(!error.retryable);
-    }
-
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::protocol::output::EngineCoreOutput;
     use crate::protocol::{decode_msgpack, encode_msgpack};
 
     #[test]

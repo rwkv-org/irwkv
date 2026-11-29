@@ -32,29 +32,6 @@ struct CoordinatorWakeupMessage {
     wave: u32,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::coordinator::handle::CoordinatorStateSnapshot;
-    use zeromq::Socket;
-
-    #[tokio::test]
-    async fn dense_counts_leave_engines_running() {
-        let state = Arc::new(CoordinatorState::new(CoordinatorStateSnapshot {
-            current_wave: 0,
-            engines_running: false,
-        }));
-        let (_tx, rx) = mpsc::unbounded_channel();
-        let mut service = ExternalCoordinatorService::new(state.clone(), rx, XSubSocket::new());
-        let counts = serde_json::json!([[0, 0, 0], [1, 2, 0.5]]);
-        service
-            .handle_publish(ZmqMessage::from(encode_msgpack(&counts).unwrap()))
-            .await
-            .unwrap();
-        assert!(state.lock().engines_running);
-    }
-}
-
 /// Coordinator-to-frontend state publish received on the front-side coordinator
 /// socket.
 ///
@@ -196,5 +173,29 @@ impl ExternalCoordinatorService {
             "external coordinator service exiting with error"
         );
         inner.close_registries(Arc::new(error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeromq::Socket;
+
+    use super::*;
+    use crate::coordinator::handle::CoordinatorStateSnapshot;
+
+    #[tokio::test]
+    async fn dense_counts_leave_engines_running() {
+        let state = Arc::new(CoordinatorState::new(CoordinatorStateSnapshot {
+            current_wave: 0,
+            engines_running: false,
+        }));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut service = ExternalCoordinatorService::new(state.clone(), rx, XSubSocket::new());
+        let counts = serde_json::json!([[0, 0, 0], [1, 2, 0.5]]);
+        service
+            .handle_publish(ZmqMessage::from(encode_msgpack(&counts).unwrap()))
+            .await
+            .unwrap();
+        assert!(state.lock().engines_running);
     }
 }

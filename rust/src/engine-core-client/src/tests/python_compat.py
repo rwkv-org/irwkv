@@ -92,6 +92,13 @@ class EngineCoreRequest(
     kv_hints: KvHintsEnvelope | None = None
 
 
+@dataclass(frozen=True)
+class RequestError:
+    code: str
+    message: str
+    retryable: bool = False
+
+
 class EngineCoreOutput(
     msgspec.Struct,
     array_like=True,
@@ -114,7 +121,7 @@ class EngineCoreOutput(
     new_sampling_mask: object | None = None
     spec_decode_metrics: object | None = None
     prompt_token_id_logprobs: object | None = None
-    validation_error: str | None = None
+    error: RequestError | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -521,6 +528,18 @@ multi_connector_stats = {
     "UnsupportedConnector": {"sample_count": 1},
 }
 
+outputs_with_error = EngineCoreOutputs(
+    outputs=[
+        EngineCoreOutput(
+            request_id="req-err",
+            new_token_ids=[],
+            finish_reason=FinishReason.ERROR,
+            error=RequestError(code="validation_error", message="bad grammar"),
+        )
+    ],
+    finished_requests={"req-err"},
+)
+
 print(msgspec.msgpack.encode(request).hex())
 print(msgspec.msgpack.encode(defaults_request).hex())
 print(msgpack.packb(multimodal_request_wire, use_bin_type=True).hex())
@@ -545,3 +564,4 @@ print(msgspec.msgpack.encode(mooncake_stats).hex())
 print(msgspec.msgpack.encode(multi_connector_stats).hex())
 print(msgspec.msgpack.encode(ready_response).hex())
 print(extended_outputs_bytes.hex())
+print(msgspec.msgpack.encode(outputs_with_error).hex())

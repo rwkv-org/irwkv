@@ -78,7 +78,8 @@ impl Error {
             | Self::Llm(LlmError::RequestValidation { .. })
             | Self::Llm(LlmError::EngineCoreClient(
                 EngineCoreError::InvalidDataParallelRank { .. },
-            )) => true,
+            ))
+            | Self::EngineCore(EngineCoreError::RequestValidation { .. }) => true,
             _ => false,
         }
     }

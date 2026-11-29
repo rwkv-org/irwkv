@@ -116,96 +116,125 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_too_long_maps_to_invalid_request() {
-        let error = irwkv_text::Error::PromptTooLong {
-            max_model_len: 8192,
-            prompt_len: 9000,
-        };
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("8192"));
-        assert!(response.error.message.contains("9000"));
-    }
+    fn text_validation_errors_map_to_bad_request() {
+        let cases: [(irwkv_text::Error, &[&str]); 10] = [
+            (
+                irwkv_text::Error::PromptTooLong {
+                    max_model_len: 8192,
+                    prompt_len: 9000,
+                },
+                &["8192", "9000"],
+            ),
+            (
+                irwkv_llm::Error::from(irwkv_engine_core_client::Error::RequestValidation {
+                    message: "Invalid structured outputs: bad grammar".to_string(),
+                })
+                .into(),
+                &["Invalid structured outputs: bad grammar"],
+            ),
+            (
+                irwkv_text::Error::InvalidThinkingTokenBudget,
+                &["thinking_token_budget"],
+            ),
+            (
+                irwkv_text::Error::MinTokensExceedsMaxTokens {
+                    min_tokens: 5,
+                    max_tokens: 4,
+                },
+                &["min_tokens=5", "max_tokens=4"],
+            ),
+            (
+                irwkv_text::Error::SamplingParams(irwkv_text::SamplingParamsError::OutOfRange {
+                    parameter: "top_p",
+                    value: 0.0,
+                    expected: "(0, 1]",
+                }),
+                &["top_p"],
+            ),
+            (
+                irwkv_text::Error::Llm(irwkv_llm::Error::EmptyPromptTokenIds {
+                    request_id: "req-1".to_string(),
+                }),
+                &["req-1"],
+            ),
+            (
+                irwkv_text::Error::Logprobs(irwkv_text::LogprobsError::TooManyCount {
+                    parameter: "logprobs",
+                    requested: 1000,
+                    max_allowed: 20,
+                }),
+                &["logprobs"],
+            ),
+            (
+                irwkv_text::Error::TokenIds(irwkv_text::TokenIdsError::OutOfVocab {
+                    parameter: "logprob_token_ids",
+                    token_ids: vec![1000],
+                    vocab_size: 1000,
+                }),
+                &["logprob_token_ids"],
+            ),
+            (
+                irwkv_text::Error::TokenIds(irwkv_text::TokenIdsError::EmptyAllowedTokenIds),
+                &["allowed_token_ids"],
+            ),
+            (
+                irwkv_text::Error::TruncatePromptTokensExceedsBudget {
+                    value: 8000,
+                    budget: 4000,
+                },
+                &["truncate_prompt_tokens=8000", "max_tokens = 4000"],
+            ),
+        ];
 
-    #[test]
-    fn invalid_grammar_from_engine_maps_to_bad_request() {
-        let error = irwkv_llm::Error::from(irwkv_engine_core_client::Error::RequestValidation {
-            message: "Invalid structured outputs: bad grammar".to_string(),
-        });
-        let error = text_submit_error("failed to collect", error.into());
-        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error.to_error_response().error.message,
-            "Invalid structured outputs: bad grammar"
-        );
-    }
+        for (error, expected_substrings) in cases {
+            let api_error = text_submit_error("failed to submit completion request", error);
+            assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
+            let response = api_error.to_error_response();
+            assert_eq!(response.error.error_type, "invalid_request_error");
+            for needle in expected_substrings {
+                assert!(
+                    response.error.message.contains(needle),
+                    "expected {:?} in {:?}",
+                    needle,
+                    response.error.message
+                );
+            }
+        }
 
-    #[test]
-    fn invalid_thinking_token_budget_maps_to_invalid_request() {
         let api_error = text_submit_error(
             "failed to submit completion request",
-            irwkv_text::Error::InvalidThinkingTokenBudget,
+            irwkv_text::Error::InvalidTruncatePromptTokens { value: -2 },
         );
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("thinking_token_budget"));
+        assert!(api_error.to_error_response().error.message.contains("must be >= -1"));
     }
 
     #[test]
-    fn min_tokens_above_max_tokens_maps_to_invalid_request() {
-        let api_error = text_submit_error(
-            "failed to submit completion request",
-            irwkv_text::Error::MinTokensExceedsMaxTokens {
-                min_tokens: 5,
-                max_tokens: 4,
-            },
-        );
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("min_tokens=5"));
-        assert!(response.error.message.contains("max_tokens=4"));
-    }
-
-    #[test]
-    fn sampling_params_validation_maps_to_invalid_request() {
-        let api_error = text_submit_error(
-            "failed to submit completion request",
-            irwkv_text::Error::SamplingParams(irwkv_text::SamplingParamsError::OutOfRange {
-                parameter: "top_p",
-                value: 0.0,
-                expected: "(0, 1]",
+    fn chat_validation_errors_map_to_bad_request() {
+        let cases = [
+            irwkv_chat::Error::Text(irwkv_text::Error::PromptTooLong {
+                max_model_len: 8192,
+                prompt_len: 9000,
             }),
-        );
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("top_p"));
-    }
-
-    #[test]
-    fn chat_wrapped_prompt_too_long_maps_to_invalid_request() {
-        let error = irwkv_chat::Error::Text(irwkv_text::Error::PromptTooLong {
-            max_model_len: 8192,
-            prompt_len: 9000,
-        });
-        let api_error = chat_submit_error("failed to submit chat request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn invalid_reasoning_parameters_map_to_invalid_request() {
-        for error in [
+            irwkv_chat::Error::Text(irwkv_text::Error::Logprobs(
+                irwkv_text::LogprobsError::TooManyCount {
+                    parameter: "prompt_logprobs",
+                    requested: 1000,
+                    max_allowed: 20,
+                },
+            )),
             irwkv_chat::Error::InvalidReasoningEffort(
                 "DeepSeek V4.1 reasoning_effort must be within [1, 100]".to_string(),
             ),
             irwkv_chat::Error::InvalidReasoningControl {
                 message: "template kwarg `thinking` must be a boolean".to_string(),
             },
-        ] {
+            irwkv_chat::Error::ChatTemplateThrown {
+                message: "Unexpected reasoning effort high.".to_string(),
+            },
+        ];
+
+        for error in cases {
             let api_error = chat_submit_error("failed to submit chat request", error);
             assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
             assert_eq!(
@@ -216,114 +245,26 @@ mod tests {
     }
 
     #[test]
-    fn chat_template_throw_maps_to_invalid_request() {
-        let error = irwkv_chat::Error::ChatTemplateThrown {
-            message: "Unexpected reasoning effort high.".to_string(),
-        };
-        let api_error = chat_submit_error("failed to submit chat request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert_eq!(response.error.message, "Unexpected reasoning effort high.");
-    }
-
-    #[test]
-    fn chat_template_render_failure_stays_internal() {
-        let error = irwkv_chat::Error::ChatTemplate(
-            "failed to render jinja template: unknown function".to_string(),
+    fn non_validation_submit_errors_stay_internal() {
+        let chat_err = chat_submit_error(
+            "failed to submit chat request",
+            irwkv_chat::Error::ChatTemplate(
+                "failed to render jinja template: unknown function".to_string(),
+            ),
         );
-        let api_error = chat_submit_error("failed to submit chat request", error);
-        assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
+        assert_eq!(chat_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    #[test]
-    fn llm_wrapped_empty_prompt_maps_to_invalid_request() {
-        let error = irwkv_text::Error::Llm(irwkv_llm::Error::EmptyPromptTokenIds {
-            request_id: "req-1".to_string(),
-        });
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn logprobs_validation_maps_to_invalid_request() {
-        let error = irwkv_text::Error::Logprobs(irwkv_text::LogprobsError::TooManyCount {
-            parameter: "logprobs",
-            requested: 1000,
-            max_allowed: 20,
-        });
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("logprobs"));
-    }
-
-    #[test]
-    fn chat_wrapped_logprobs_validation_maps_to_invalid_request() {
-        let error = irwkv_chat::Error::Text(irwkv_text::Error::Logprobs(
-            irwkv_text::LogprobsError::TooManyCount {
-                parameter: "prompt_logprobs",
-                requested: 1000,
-                max_allowed: 20,
-            },
-        ));
-        let api_error = chat_submit_error("failed to submit chat request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn out_of_vocab_validation_maps_to_invalid_request() {
-        let error = irwkv_text::Error::TokenIds(irwkv_text::TokenIdsError::OutOfVocab {
-            parameter: "logprob_token_ids",
-            token_ids: vec![1000],
-            vocab_size: 1000,
-        });
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn empty_allowed_token_ids_maps_to_invalid_request() {
-        let error = irwkv_text::Error::TokenIds(irwkv_text::TokenIdsError::EmptyAllowedTokenIds);
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("allowed_token_ids"));
-    }
-
-    #[test]
-    fn truncate_exceeds_budget_maps_to_invalid_request() {
-        let error = irwkv_text::Error::TruncatePromptTokensExceedsBudget {
-            value: 8000,
-            budget: 4000,
-        };
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("truncate_prompt_tokens=8000"));
-        assert!(response.error.message.contains("max_tokens = 4000"));
-    }
-
-    #[test]
-    fn invalid_truncate_prompt_tokens_maps_to_invalid_request() {
-        let error = irwkv_text::Error::InvalidTruncatePromptTokens { value: -2 };
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
-        let response = api_error.to_error_response();
-        assert_eq!(response.error.error_type, "invalid_request_error");
-        assert!(response.error.message.contains("-2"));
-        assert!(response.error.message.contains("must be >= -1"));
-    }
-
-    #[test]
-    fn other_submit_errors_stay_internal() {
-        let error = irwkv_text::Error::Tokenizer("backend exploded".to_string());
-        let api_error = text_submit_error("failed to submit completion request", error);
-        assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-        let response = api_error.to_error_response();
-        assert!(response.error.message.starts_with("failed to submit completion request:"));
+        let text_err = text_submit_error(
+            "failed to submit completion request",
+            irwkv_text::Error::Tokenizer("backend exploded".to_string()),
+        );
+        assert_eq!(text_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            text_err
+                .to_error_response()
+                .error
+                .message
+                .starts_with("failed to submit completion request:")
+        );
     }
 }
