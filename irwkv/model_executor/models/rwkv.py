@@ -1293,6 +1293,22 @@ class RwkvModel(nn.Module):
         )
 
 
+_MTP_TENSOR_NAMES = (
+    "proj.weight",
+    "gate.weight",
+    "up.weight",
+    "down.weight",
+    "norm_e.weight",
+    "norm_e.bias",
+    "norm_h.weight",
+    "norm_h.bias",
+    "norm_mlp.weight",
+    "norm_mlp.bias",
+    "norm_out.weight",
+    "norm_out.bias",
+)
+
+
 class RwkvForCausalLM(
     nn.Module,
     HasInnerState,
@@ -1326,6 +1342,11 @@ class RwkvForCausalLM(
         self._weights_processed = False
         self._mtp_weights: dict[str, torch.Tensor] = {}
         self.draft_loop = None
+        if getattr(config, "mtp_depth", 0):
+            for name in _MTP_TENSOR_NAMES:
+                buf_name = f"_mtp_{name.replace('.', '_')}"
+                self.register_buffer(buf_name, torch.empty(0, dtype=torch.bfloat16))
+                getattr(self, buf_name).weight_loader_numel = 0
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1420,6 +1441,11 @@ class RwkvForCausalLM(
         from safetensors.torch import load_file
 
         weights = self._mtp_weights
+        if not weights and getattr(self, "_mtp_proj_weight", torch.empty(0)).numel():
+            weights = {
+                f"mtp.{name}": getattr(self, f"_mtp_{name.replace('.', '_')}")
+                for name in _MTP_TENSOR_NAMES
+            }
         if not weights and (sidecar := getattr(self.config, "irwkv_mtp_sidecar", None)):
             weights = {
                 name.replace("mtp.blocks.0.", "mtp.", 1): tensor
@@ -1434,6 +1460,12 @@ class RwkvForCausalLM(
             eps=self.config.mtp_norm_epsilon or self.config.layer_norm_epsilon,
             **_lora_kwargs(self.lm_head, ""),
         )
+        # Keep serializable buffer views on the module without duplicating VRAM.
+        for name in _MTP_TENSOR_NAMES:
+            key = name.replace(".", "_")
+            buf = loop._weights[key].data
+            buf.weight_loader_numel = 0
+            setattr(self, f"_mtp_{key}", buf)
         # The provider owns the runtime format and its shared LM-head reference.
         object.__setattr__(self, "draft_loop", loop)
         self._mtp_weights.clear()

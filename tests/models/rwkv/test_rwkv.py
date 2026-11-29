@@ -1245,9 +1245,11 @@ def _single_rank(monkeypatch, default_irwkv_config):
 
 
 @pytest.mark.usefixtures("_single_rank")
-@pytest.mark.parametrize("tensorized", [False, True])
+@pytest.mark.parametrize(
+    "mode", ["native", "tensorized_sidecar", "tensorized_embedded"]
+)
 @torch.inference_mode()
-def test_mtp_loads_with_shared_base_weights(tmp_path, tensorized) -> None:
+def test_mtp_loads_with_shared_base_weights(tmp_path, mode) -> None:
     from flashrwkv2.mtp import DraftLoop
     from safetensors.torch import save_file
     from transformers.models.rwkv.modeling_rwkv import RwkvMTP
@@ -1261,7 +1263,7 @@ def test_mtp_loads_with_shared_base_weights(tmp_path, tensorized) -> None:
     embedding = model.model.embed_tokens.weight
     checkpoint_embedding = torch.ones_like(embedding)
     weights = {f"mtp.{name}": t for name, t in pretrained_mtp.state_dict().items()}
-    if tensorized:
+    if mode == "tensorized_sidecar":
         hf_config.irwkv_mtp_sidecar = str(tmp_path / "mtp.safetensors")
         save_file(weights, hf_config.irwkv_mtp_sidecar)
         embedding.copy_(checkpoint_embedding)
@@ -1271,10 +1273,26 @@ def test_mtp_loads_with_shared_base_weights(tmp_path, tensorized) -> None:
             [("model.embed_tokens.weight", checkpoint_embedding), *weights.items()]
         )
         model.process_weights_after_loading()
+        if mode == "tensorized_embedded":
+            serialized = {k: v.clone() for k, v in model.state_dict().items()}
+            config.compilation_config.static_forward_context.clear()
+            model = RwkvForCausalLM(irwkv_config=config)
+            for name, tensor in serialized.items():
+                parent, _, attr = name.rpartition(".")
+                owner = model.get_submodule(parent) if parent else model
+                if attr in owner._parameters:
+                    owner._parameters[attr].copy_(tensor)
+                else:
+                    setattr(owner, attr, tensor)
+            embedding = model.model.embed_tokens.weight
+            model.process_weights_after_tensorizer_loading()
 
     assert isinstance(model.draft_loop, DraftLoop)
     assert model.draft_loop.depth == hf_config.mtp_depth
     assert model.draft_loop.lm_head.data_ptr() == model.lm_head.weight.data_ptr()
+    assert model._mtp_proj_weight.data_ptr() == (
+        model.draft_loop._weights["proj_weight"].data_ptr()
+    )
     assert model.model.embed_tokens.weight.data_ptr() == embedding.data_ptr()
     assert torch.equal(
         model.embed_for_mtp(torch.tensor([1, 2])), checkpoint_embedding[1:3]
