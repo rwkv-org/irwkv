@@ -514,6 +514,44 @@ def test_mtp_mixed_batch_preserves_ordinary_sampling_rows() -> None:
     assert last.tolist() == [2, 5, 12]
 
 
+def test_mtp_dispatch_pads_to_the_next_verify_graph(monkeypatch) -> None:
+    from irwkv.v1.worker.gpu import cudagraph_utils
+
+    monkeypatch.setattr(
+        cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None
+    )
+    config = _config()
+    config.scheduler_config.max_num_seqs = 8
+    config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8, 16, 32]
+    config.compilation_config.max_cudagraph_capture_size = 32
+    manager = cudagraph_utils.CudaGraphManager(
+        config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL,
+        decode_query_len=1,
+        requires_max_query_len=True,
+        spec_decode_query_len=5,
+    )
+    manager._graphs_captured = True
+    verify = manager.dispatch(3, 15, uniform_token_count=5, max_query_len=5)
+    assert (verify.cg_mode, verify.num_reqs, verify.num_tokens) == (
+        CUDAGraphMode.FULL,
+        4,
+        20,
+    )
+    ordinary = manager.dispatch(3, 3, uniform_token_count=1, max_query_len=1)
+    assert (ordinary.cg_mode, ordinary.num_reqs, ordinary.num_tokens) == (
+        CUDAGraphMode.FULL,
+        4,
+        4,
+    )
+
+
 def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
     builder = object.__new__(RwkvAttentionMetadataBuilder)
     builder._device = torch.device("cpu")

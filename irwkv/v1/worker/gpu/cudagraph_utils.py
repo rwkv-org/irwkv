@@ -180,6 +180,7 @@ class CudaGraphManager:
 
         self._candidates: dict[int, list[BatchExecutionDescriptor]] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
+        self._spec_capture_descs: list[BatchExecutionDescriptor] = []
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
@@ -320,7 +321,7 @@ class CudaGraphManager:
             width = self.spec_decode_query_len
             capacity = min(self.max_num_reqs, max_cg_capture_size // width)
             if capacity:
-                descs_by_mode[decode_mode].extend(
+                self._spec_capture_descs = [
                     BatchExecutionDescriptor(
                         cg_mode=decode_mode,
                         num_tokens=size * width,
@@ -329,14 +330,19 @@ class CudaGraphManager:
                         max_query_len=width,
                     )
                     for size in mtp_batch_capacities(capacity)
-                )
+                ]
+                descs_by_mode[decode_mode].extend(self._spec_capture_descs)
 
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
 
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
-            mode_descs = tuple(reversed(descs_by_mode.get(mode, [])))
+            mode_descs = (
+                desc
+                for desc in reversed(descs_by_mode.get(mode, []))
+                if desc not in self._spec_capture_descs
+            )
             current_range_start = 0
             for num_tokens, group in groupby(mode_descs, lambda d: d.num_tokens):
                 matching = list(group)
@@ -476,15 +482,15 @@ class CudaGraphManager:
         num_ubatches: int = 1,
     ) -> BatchExecutionDescriptor:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
-        key = num_tokens
-        if self._graphs_captured and num_tokens > 0 and key in self._candidates:
-            for desc in self._candidates[key]:
-                if (
-                    self.spec_decode_query_len is not None
-                    and uniform_token_count == self.spec_decode_query_len
-                    and desc.uniform_token_count != uniform_token_count
-                ):
-                    continue
+        if self._graphs_captured and num_tokens > 0:
+            if (
+                self.spec_decode_query_len is not None
+                and uniform_token_count == self.spec_decode_query_len
+            ):
+                candidates = self._spec_capture_descs
+            else:
+                candidates = self._candidates.get(num_tokens, [])
+            for desc in candidates:
                 if _is_compatible(
                     desc,
                     num_reqs,

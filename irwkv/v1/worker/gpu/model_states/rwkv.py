@@ -585,12 +585,7 @@ class RwkvModelState(DefaultModelState):
         self._mtp_verify_slots = metadata.state_indices.index_select(
             0, self._stage_state_coordinates(rows)[0]
         )
-        if not metadata.is_live:
-            metadata.num_active_tokens = metadata.cu_seqlens[-1:]
-            metadata.num_active_sequences = metadata.state_indices.new_full(
-                (1,), metadata.batch_size
-            )
-            metadata.validated_metadata = None
+        assert metadata.is_live
         return result
 
     def verify_mtp(self, hidden_states, input_batch, sample, grammar_output):

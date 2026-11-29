@@ -209,6 +209,7 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._live_graph_tickets: list[object] = []
         self.mtp_depth = getattr(config, "mtp_depth", 0)
         self._spec_scratch_handle: _FlashRWKVStateHandle | None = None
+        self._spec_zero_handle: _FlashRWKVStateHandle | None = None
         self._spec_wkv_cache: torch.Tensor | None = None
         self._spec_norm_tmix: torch.Tensor | None = None
         self._spec_norm_cmix: torch.Tensor | None = None
@@ -241,6 +242,8 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
             dtype=self.state_dtype,
         )
         self._spec_scratch_handle = self._prepare_state(scratch)
+        if self.state_dtype == torch.float16:
+            self._spec_zero_handle = self._prepare_state(torch.zeros_like(scratch[:1]))
         self._spec_wkv_cache = torch.empty(
             (layers, 5, tokens, channels), device=device, dtype=torch.bfloat16
         )
@@ -359,6 +362,7 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._num_slots = 0
         self._live_graph_tickets.clear()
         self._spec_scratch_handle = None
+        self._spec_zero_handle = None
         self._spec_wkv_cache = None
         self._spec_norm_tmix = None
         self._spec_norm_cmix = None
@@ -409,6 +413,13 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         self._cmix_shift_pool.index_fill_(1, long_indices, 0)
         if self._wkv_state_pool is not None:
             self._wkv_state_pool.index_fill_(1, long_indices, 0)
+        elif self._spec_zero_handle is not None:
+            ticket = self._prepare_slot_copy_ticket(indices)
+            source = torch.zeros_like(indices)
+            for handle in self._wkv_handles:
+                handle.copy_slots_(
+                    self._spec_zero_handle, source, indices, validated_metadata=ticket
+                )
         else:
             for handle in self._wkv_handles:
                 handle.reset_slots_(indices)
@@ -438,6 +449,12 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
                 values = layer_pool.index_select(0, source_long)
                 layer_pool.index_copy_(0, destination_long, values)
                 del values
+        elif self.mtp_depth:
+            ticket = self._prepare_slot_copy_ticket(destination)
+            for handle in self._wkv_handles:
+                handle.copy_slots_(
+                    handle, source, destination, validated_metadata=ticket
+                )
         else:
             for handle in self._wkv_handles:
                 handle.copy_slots_(handle, source, destination)
@@ -488,6 +505,20 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
     def warmup_live_metadata(self, metadata: RwkvAttentionMetadata) -> None:
         self._live_graph_tickets.append(self._prepare_live_ticket(metadata))
 
+    def _prepare_slot_copy_ticket(self, slots: torch.Tensor) -> object:
+        count = slots.numel()
+        offsets = torch.arange(count + 1, dtype=torch.int32, device=slots.device)
+        return _load_flashrwkv2().prepare_tmix_wkv7_recurrent_metadata(
+            offsets,
+            slots,
+            state_pool_size=self.state_pool_size,
+            token_capacity=count,
+            sequence_capacity=count,
+            max_seqlen_capacity=1,
+            num_active_tokens=offsets[-1:],
+            num_active_sequences=offsets[-1:],
+        )
+
     def prepare_spec_metadata(self, metadata: RwkvAttentionMetadata) -> None:
         spec = metadata.spec
         assert spec is not None and self._spec_rows is not None
@@ -509,18 +540,7 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
         if ordinary.numel():
             main_slots = metadata.state_indices.index_select(0, ordinary)
             scratch_slots = spec.scratch_indices.index_select(0, ordinary)
-            count = ordinary.numel()
-            offsets = torch.arange(count + 1, dtype=torch.int32, device=ordinary.device)
-            ticket = prepare(
-                offsets,
-                main_slots,
-                state_pool_size=self.state_pool_size,
-                token_capacity=count,
-                sequence_capacity=count,
-                max_seqlen_capacity=1,
-                num_active_tokens=offsets[-1:],
-                num_active_sequences=offsets[-1:],
-            )
+            ticket = self._prepare_slot_copy_ticket(main_slots)
             spec.ordinary_copy = scratch_slots, main_slots, ticket
         if metadata.retain_ticket:
             self._live_graph_tickets.append(spec.scratch_ticket)

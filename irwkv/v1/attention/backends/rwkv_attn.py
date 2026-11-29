@@ -117,6 +117,7 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
         self._state_layer = irwkv_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
+        self._mtp_enabled = self._state_layer.mtp_depth > 0
         self._device = device
         self._live_buffers: dict[
             tuple[int, int, int],
@@ -246,7 +247,14 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
     ) -> RwkvAttentionMetadata:
         del common_prefix_len, fast_build
         state_indices = self._state_indices(common_attn_metadata)
-        if self._use_live_metadata:
+        descriptor = (
+            common_attn_metadata.num_reqs,
+            common_attn_metadata.num_actual_tokens,
+            common_attn_metadata.max_query_len,
+        )
+        if self._use_live_metadata and (
+            not self._mtp_enabled or descriptor in self._captured_descriptors
+        ):
             return self._build_live(
                 common_attn_metadata, state_indices, for_capture=False
             )
@@ -261,6 +269,9 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
             sequence_capacity=batch_size,
             max_seqlen_capacity=max_seqlen,
         )
+        if self._mtp_enabled:
+            metadata.num_active_tokens = metadata.cu_seqlens[-1:]
+            metadata.num_active_sequences = state_indices.new_full((1,), batch_size)
         metadata.validated_metadata = self._state_layer.prepare_metadata_ticket(
             metadata
         )
