@@ -135,6 +135,8 @@ class Request:
             prompt_token_ids, prompt_embeds
         )
         self._output_token_ids: list[int] = []
+        self.spec_token_ids: list[int] = []
+        self.spec_verify = False
         if self.prompt_token_ids is None:
             self._all_token_ids: list[int] = [0] * self.num_prompt_tokens
         elif self.prompt_is_token_ids is None:

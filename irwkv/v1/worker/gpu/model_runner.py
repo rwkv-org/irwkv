@@ -117,6 +117,7 @@ from irwkv.v1.worker.gpu.kv_connector import (
     get_kv_connector,
 )
 from irwkv.v1.worker.gpu.model_states import init_model_state
+from irwkv.v1.worker.gpu.model_states.rwkv import RwkvModelState
 from irwkv.v1.worker.gpu.pp_utils import PPHandler
 from irwkv.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
@@ -286,6 +287,9 @@ class GPUModelRunner:
                     irwkv_config=self.irwkv_config,
                     model_config=self.irwkv_config.model_config,
                 )
+            mtp_depth = getattr(self.model_config.hf_config, "mtp_depth", 0)
+            if mtp_depth and hasattr(self.model, "get_rwkv_state_layer"):
+                self.model.get_rwkv_state_layer().allocate_spec_workspace(self.device)
 
         time_after_load = time.perf_counter()
 
@@ -299,6 +303,12 @@ class GPUModelRunner:
         # Initialize the components that require the model.
         self.model_state = init_model_state(
             self.irwkv_config, self.model, self.encoder_cache, self.device
+        )
+        self._rwkv_mtp_state: RwkvModelState | None = (
+            self.model_state
+            if isinstance(self.model_state, RwkvModelState)
+            and self.model_state.mtp_speculator is not None
+            else None
         )
 
         self.decode_query_len = 1
@@ -637,6 +647,8 @@ class GPUModelRunner:
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        mtp_depth = getattr(self.model_state, "mtp_depth", 0)
+        mtp_max_batch = getattr(self.model_state, "mtp_max_batch_size", 0)
         self.cudagraph_manager = ModelCudaGraphManager(
             self.irwkv_config,
             self.device,
@@ -644,6 +656,12 @@ class GPUModelRunner:
             decode_query_len=self.decode_query_len,
             ubatch_runner=self.ubatch_runner,
             requires_max_query_len=(self.model_state.requires_cudagraph_max_query_len),
+            spec_decode_query_len=mtp_depth + 1
+            if mtp_depth and self.dp_size == 1
+            else None,
+            spec_decode_max_reqs=mtp_max_batch
+            if mtp_depth and self.dp_size == 1
+            else None,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -781,6 +799,10 @@ class GPUModelRunner:
         if self.is_last_pp_rank:
             assert sample_hidden_states is not None
             self._dummy_sampler_run(sample_hidden_states)
+        if (
+            speculator := getattr(self.model_state, "mtp_speculator", None)
+        ) is not None:
+            speculator.capture_draft_graphs()
 
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
@@ -1125,6 +1147,23 @@ class GPUModelRunner:
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
+        spec_verify_rows = None
+        spec_verify_mask = None
+        spec_depth = 0
+        if scheduler_output.spec_verify_req_ids:
+            verify_mask_np = np.fromiter(
+                (req_id in scheduler_output.spec_verify_req_ids for req_id in req_ids),
+                dtype=bool,
+                count=num_reqs,
+            )
+            spec_verify_rows = np.flatnonzero(verify_mask_np)
+            spec_verify_mask = async_tensor_h2d(verify_mask_np, device=self.device)
+            assert spec_verify_rows.size == len(scheduler_output.spec_verify_req_ids)
+            spec_depth = getattr(self.model_state, "mtp_depth", 0)
+            assert spec_depth and np.all(
+                num_scheduled_tokens_np[spec_verify_rows] == spec_depth + 1
+            )
+
         logits_indices = prepare_sampled_tokens(
             self.input_buffers.input_ids,
             idx_mapping,
@@ -1132,6 +1171,9 @@ class GPUModelRunner:
             query_start_loc,
             seq_lens,
             self.req_states.prefill_len.gpu,
+            self.req_states.all_token_ids.gpu if spec_depth else None,
+            spec_depth,
+            spec_verify_mask,
         )
 
         fast_prefill = None
@@ -1193,6 +1235,7 @@ class GPUModelRunner:
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
             max_query_len=batch_desc.max_query_len,
+            spec_verify_rows=spec_verify_rows,
         )
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
@@ -1398,6 +1441,11 @@ class GPUModelRunner:
                 )
 
         skip_compiled = False
+        verify_reqs = scheduler_output.spec_verify_req_ids
+        spec_verify = (
+            not dummy_run and bool(verify_reqs) and len(verify_reqs) == num_reqs
+        )
+        eager_verify = bool(verify_reqs) and not spec_verify
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -1407,12 +1455,15 @@ class GPUModelRunner:
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or eager_verify,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not verify_reqs
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
+            spec_verify=spec_verify,
         )
 
         if batch_desc.num_tokens == 0:
@@ -1706,9 +1757,25 @@ class GPUModelRunner:
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        last_token_indices = input_batch.logits_indices
+        rwkv_mtp_state = self._rwkv_mtp_state
+        if input_batch.spec_verify_rows is None:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
+        else:
+            assert rwkv_mtp_state is not None
+            sampler_output, last_token_indices = rwkv_mtp_state.verify_mtp(
+                hidden_states, input_batch, self.sample, grammar_output
+            )
+            num_sampled = sampler_output.num_sampled
+            num_rejected = sampler_output.num_rejected
+
+        drafts = None
+        if rwkv_mtp_state is not None:
+            drafts = rwkv_mtp_state.draft_mtp(
+                hidden_states, input_batch, sampler_output, last_token_indices
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -1756,13 +1823,14 @@ class GPUModelRunner:
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            spec_drafts=None if drafts is None else (drafts[0], drafts[2]),
+            on_num_sampled=(
+                None
+                if rwkv_mtp_state is None
+                else rwkv_mtp_state.align_spec_callback(input_batch)
+            ),
         )
 
-        # Postprocess results and update request states.
-        # NOTE: This is intentionally done after creating the AsyncOutput,
-        # ensuring that `copy_event` is recorded before calling postprocess.
-        # This sequencing may slightly reduce latency as async D2H copy does not
-        # need to wait for the postprocess to finish.
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -1770,6 +1838,13 @@ class GPUModelRunner:
             num_rejected,
             input_batch.query_start_loc,
         )
+        if drafts is not None:
+            assert rwkv_mtp_state is not None
+            rwkv_mtp_state.finish_mtp_step(
+                drafts,
+                self.req_states.total_len.gpu,
+                self.req_states.all_token_ids.gpu,
+            )
 
         # Post-step KV connector related operations.
         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)

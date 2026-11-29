@@ -136,6 +136,9 @@ class Scheduler(SchedulerInterface):
             and self.kv_events_config.enable_kv_cache_events
         )
         self.num_sampled_tokens_per_step = 1
+        self.mtp_max_batch_size: int = getattr(
+            irwkv_config.model_config.hf_config, "mtp_max_batch_size", 0
+        )
 
         # Create KVConnector for the Scheduler. Note that each Worker
         # will have a corresponding KVConnector with Role=WORKER.
@@ -378,6 +381,9 @@ class Scheduler(SchedulerInterface):
         # resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         if start >= prefill_end:
+            if request.spec_token_ids:
+                block_size = self.cache_config.block_size
+                return min(num_new_tokens, block_size - start % block_size)
             return num_new_tokens
 
         block_size = self.cache_config.block_size
@@ -491,6 +497,7 @@ class Scheduler(SchedulerInterface):
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
+        spec_verify_req_ids: set[str] = set()
         token_budget = self.max_num_scheduled_tokens
         input_budget = self.scheduler_config.max_num_batched_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
@@ -581,6 +588,19 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            num_spec_tokens = len(request.spec_token_ids)
+            if num_spec_tokens:
+                assert not request.spec_verify
+                if num_new_tokens != 1 or (
+                    self.mtp_max_batch_size
+                    and num_eligible_reqs > self.mtp_max_batch_size
+                ):
+                    request.spec_token_ids.clear()
+                    num_spec_tokens = 0
+            if num_spec_tokens:
+                num_new_tokens = min(
+                    1 + num_spec_tokens, request.max_tokens - request.num_output_tokens
+                )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget, input_budget - 0)
@@ -617,6 +637,11 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     encoder_compute_budget,
                 )
+
+            if num_spec_tokens and num_new_tokens != 1 + num_spec_tokens:
+                request.spec_token_ids.clear()
+                num_spec_tokens = 0
+                num_new_tokens = min(num_new_tokens, 1)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -678,6 +703,7 @@ class Scheduler(SchedulerInterface):
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            spec_verify_req_ids.discard(preempted_req_id)
                             token_budget += restored
                             input_budget += restored
                             req_to_new_blocks.pop(preempted_req_id)
@@ -715,6 +741,9 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
+            if num_spec_tokens:
+                request.spec_verify = True
+                spec_verify_req_ids.add(request_id)
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens
             req_index += 1
@@ -1248,6 +1277,7 @@ class Scheduler(SchedulerInterface):
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
+            spec_verify_req_ids=spec_verify_req_ids,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             scheduled_encoder_input_stats=scheduled_encoder_input_stats,
             num_common_prefix_blocks=num_common_prefix_blocks,
@@ -1322,6 +1352,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.spec_token_ids.clear()
+        request.spec_verify = False
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
         # acceptance) but must not mutate the reset counters; each step drains
@@ -1778,6 +1810,18 @@ class Scheduler(SchedulerInterface):
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
+            if req_id in scheduler_output.spec_verify_req_ids:
+                assert request.spec_verify and 1 <= len(generated_token_ids) <= (
+                    num_tokens_scheduled
+                )
+                request.num_computed_tokens -= num_tokens_scheduled - len(
+                    generated_token_ids
+                )
+                request.spec_verify = False
+            if not output_is_stale and not request.resumable:
+                request.spec_token_ids = model_runner_output.spec_token_ids.get(
+                    req_id, []
+                )
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:

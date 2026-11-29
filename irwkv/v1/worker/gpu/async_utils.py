@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -23,6 +24,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_sampled_tokens: torch.Tensor,
         main_stream: torch.cuda.Stream,
         copy_stream: torch.cuda.Stream,
+        spec_drafts: tuple[list[str], torch.Tensor] | None = None,
+        on_num_sampled: Callable[[np.ndarray], None] | None = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -30,6 +33,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
+        self.spec_drafts = spec_drafts
+        self.on_num_sampled = on_num_sampled
         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
         self.copy_event = torch.cuda.Event(blocking=True)
 
@@ -46,6 +51,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+            self.spec_drafts_np = (
+                None if spec_drafts is None else async_copy_to_np(spec_drafts[1])
+            )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
             if sampler_output.sampling_mask_tensors is not None:
                 self.sampling_mask_tensors = (
@@ -63,6 +71,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         self.copy_event.synchronize()
+        if self.on_num_sampled is not None:
+            self.on_num_sampled(self.num_sampled_tokens_np)
+            self.on_num_sampled = None
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -73,6 +84,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
         for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
+        if self.spec_drafts is not None:
+            assert self.spec_drafts_np is not None
+            self.model_runner_output.spec_token_ids = dict(
+                zip(self.spec_drafts[0], self.spec_drafts_np.tolist(), strict=True)
+            )
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (

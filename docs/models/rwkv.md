@@ -29,17 +29,37 @@ Checkpoints must use the canonical `model_type="rwkv"` configuration, safetensor
 
 ### FlashRWKV2 Dependency Contract
 
-`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a4` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
+`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a5` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
 
 - **State & metadata**: `prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_fp16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_metadata`
 - **Fused layer islands**: `infer_embedding_ln0_forward_varlen`, `infer_tmix_postnorm_tokenshift_forward_varlen`, `infer_tmix_wkv_prepare_forward_varlen`, `infer_tmix_wkv7_recurrent_fp32io16_forward_varlen`, `infer_tmix_wkv7_recurrent_fp16_forward_varlen`, `infer_tmix_readout_forward_varlen`, `infer_cmix_forward_varlen`, `infer_post_norm_output_forward_varlen`, `infer_head_linear_all_forward_varlen`
 - **Rapid-Sampling**: `setup_sampling_states`, `infer_sampling_six_parameter_forward_varlen`
+- **LightMTP**: `flashrwkv2.mtp.DraftLoop`, state-only WKV recurrence with `r=None`, and live slot copies with `copy_slots_`
 
 ---
 
 ## Serve a model
 
 RWKV serving defaults to BF16 weights, token activations, and shift states, **FP16 WKV state**, and FP32 internal arithmetic and LM-head logits. Chunked prefill is required.
+
+### LightMTP speculative decoding
+
+LightMTP uses the checkpoint's `mtp_depth` and `mtp.*` weights, or a local
+`mtp_config.json` and `mtp.safetensors` sidecar. Set `IRWKV_RWKV_MTP_DEPTH=0`
+to disable it. A positive override caps the checkpoint's depth.
+`IRWKV_RWKV_MTP_MAX_BATCH_SIZE` (default `16`) caps the active request batch
+size that allocates speculative workspace and drafts tokens so high-concurrency
+serving stays compute-bound without extra VRAM or verify overhead. LightMTP
+requires one pipeline stage and uses synchronous scheduling. Eligible greedy
+requests draft once active prefills finish, and can verify alongside ordinary
+sampling requests. Mixing penalties, logprobs, or structured output into a batch
+affects only the eligibility of the request that uses them.
+
+The verifier shares a single recurrent scratch layer and retains BF16 inputs
+for the WKV and shift updates. Each commit advances the request by its
+accepted prefix and replays a captured CUDA graph when FULL CUDA graphs are
+enabled. Mixed verification executes eagerly. Uniform verification can replay
+a FULL CUDA graph when data parallelism is disabled.
 
 | Tensor / Stage | Precision | Notes |
 | --- | --- | --- |
@@ -80,7 +100,7 @@ Reference defaults for **G1l** and **G1l-preview** artifacts (`top_k=-1` disable
 ### Profile Selection Precedence
 
 1. **Tools active**: If `tools` are supplied in the request, `tools_generation_config.json` is always selected regardless of `fake_cot_mode`.
-2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/83447dd9935ccce8cbec2693853e76a1c9c2212f/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
+2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/0b9d81e8af959eb5b0ac99033dbd0a392e23321d/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
 3. **Open Think**: Default when neither condition above applies (`generation_config.json`).
 
 Explicit request sampling fields override the selected profile. Offline `LLM.chat()` and `LLM.enqueue_chat()` apply the exact same profile selection when `sampling_params` is omitted. `min_p` defaults to `0` (disabled); a positive value filters tokens with probability below `min_p` times the highest token probability after applying current penalties and temperature and before Rapid-Sampling applies `top_k` and `top_p`.
@@ -130,6 +150,8 @@ The canonical artifact chat template emits `**Tool Call:**` followed by a fenced
 | `IRWKV_CHAT_TEMPLATE_FUEL` | `500000` | MiniJinja template execution fuel limit validated by the Rust frontend |
 | `IRWKV_ALLOW_RUNTIME_LORA_UPDATING` | `0` | Set to `1` to expose `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` (requires `--api-server-count 1`) |
 | `IRWKV_RELOAD_MODE` | `layerwise` | Online weight reload strategy: `layerwise` (default) or `direct` |
+| `IRWKV_RWKV_MTP_DEPTH` | Checkpoint default | Override RWKV LightMTP speculation depth (`0` disables LightMTP) |
+| `IRWKV_RWKV_MTP_MAX_BATCH_SIZE` | `16` | Maximum active batch size for RWKV LightMTP drafting and scratch workspace |
 | `IRWKV_SERVER_DEV_MODE` | `0` | Enables internal/RL dev endpoints; **never enable in public production** (see [Security Guide](../usage/security.md)) |
 
 ---

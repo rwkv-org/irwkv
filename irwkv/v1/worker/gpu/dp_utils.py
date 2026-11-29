@@ -218,6 +218,7 @@ def dispatch_cg_and_sync_dp(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    spec_verify: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -246,6 +247,7 @@ def dispatch_cg_and_sync_dp(
             microbatches. Agreed across ranks before it takes effect.
         uniform_decode: Whether this rank's batch is a uniform decode, used
             to pick the microbatching split.
+        spec_verify: Whether every row verifies speculative tokens.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -259,7 +261,8 @@ def dispatch_cg_and_sync_dp(
     """
     reuse_eager = dp_sync_state is not None and dp_sync_state.eager
 
-    if need_eager or reuse_eager:
+    # Coordinated and microbatched graphs do not carry speculative state metadata.
+    if need_eager or reuse_eager or (spec_verify and dp_size > 1):
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
@@ -275,6 +278,7 @@ def dispatch_cg_and_sync_dp(
             num_tokens,
             dp_sync_state.uniform_token_count if dp_sync_state else uniform_token_count,
             max_query_len=max_query_len,
+            spec_verify=spec_verify,
         )
 
     if dp_size == 1:
@@ -309,6 +313,6 @@ def dispatch_cg_and_sync_dp(
         dp_rank,
         max_query_len=max_query_len,
         parallel_config=parallel_config,
-        allow_ubatching=allow_ubatching,
+        allow_ubatching=allow_ubatching and not spec_verify,
         uniform_decode=uniform_decode,
     )
