@@ -17,7 +17,11 @@ from irwkv.entrypoints.openai.responses.protocol import ResponsesRequest
 from irwkv.parser.parser_manager import ParserManager
 from irwkv.tool_parsers import ToolParser, ToolParserManager
 from irwkv.tool_parsers.rwkv_tool_parser import RwkvToolParser
-from irwkv.tool_parsers.structural_tag_registry import get_model_structural_tag
+from irwkv.tool_parsers.structural_tag_registry import (
+    get_model_structural_tag,
+    limit_to_single_tool_call,
+)
+from irwkv.tool_parsers.tool_strict_level import ToolStrictLevel
 
 
 class FakeTokenizer:
@@ -437,3 +441,47 @@ def test_rwkv_required_grammar_handles_native_turn_stops(turn_stop: str) -> None
         "reasoning" + turn_stop,
         require_termination=False,
     )
+
+
+@pytest.mark.parametrize("turn_stop", ["✿", "\nUser:", "\n### User"])
+def test_rwkv_auto_single_call_grammar_handles_native_turn_stops(
+    turn_stop: str,
+) -> None:
+    tools = [_tool("get_weather")]
+    call = (
+        '**Tool Call:**\n```json\n{"name": "get_weather", '
+        '"arguments": {"city": "Paris"}}\n```'
+    )
+
+    tag = get_model_structural_tag(
+        model="rwkv",
+        tools=tools,
+        tool_choice="auto",
+        reasoning=False,
+        strict_level=ToolStrictLevel.FUNCTION,
+    )
+    assert tag is not None
+    limit_to_single_tool_call(tag)
+    grammar = Grammar.from_structural_tag(tag)
+
+    assert _is_grammar_accept_string(grammar, "Plain answer." + turn_stop)
+    assert _is_grammar_accept_string(grammar, call)
+    assert _is_grammar_accept_string(grammar, call + turn_stop)
+    assert not _is_grammar_accept_string(grammar, call + "\n" + call)
+    assert not _is_grammar_accept_string(grammar, call + " trailing")
+
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="rwkv",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    adjusted = parser_cls(FakeTokenizer(), tools=tools).adjust_request(
+        _request(tools, "auto", parallel_tool_calls=False)
+    )
+    assert adjusted.structured_outputs is not None
+    assert adjusted.structured_outputs.structural_tag is not None
+    request_grammar = Grammar.from_structural_tag(
+        adjusted.structured_outputs.structural_tag
+    )
+    assert _is_grammar_accept_string(request_grammar, call + turn_stop)
+    assert not _is_grammar_accept_string(request_grammar, call + "\n" + call)

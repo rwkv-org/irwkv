@@ -246,12 +246,22 @@ impl StructuralTagBuilder for RwkvStructuralTagBuilder {
                 )
             })
             .collect::<Vec<_>>();
+        let optional_turn_stop = || {
+            Format::optional(Format::or(
+                RWKV_TURN_STOPS.iter().copied().map(Format::const_string).collect(),
+            ))
+        };
         let format = match ctx.tool_choice {
             BuilderToolChoice::Auto if tags.is_empty() => Format::any_text(),
-            BuilderToolChoice::Auto => Format::TriggeredTags(
-                TriggeredTagsFormat::new(&[RWKV_TOOL_MARKER], tags)
-                    .with_stop_after_first(!ctx.options.parallel_tool_calls),
-            ),
+            BuilderToolChoice::Auto if !ctx.options.parallel_tool_calls => Format::sequence(vec![
+                Format::TriggeredTags(
+                    TriggeredTagsFormat::new(&[RWKV_TOOL_MARKER], tags).with_stop_after_first(true),
+                ),
+                optional_turn_stop(),
+            ]),
+            BuilderToolChoice::Auto => {
+                Format::TriggeredTags(TriggeredTagsFormat::new(&[RWKV_TOOL_MARKER], tags))
+            }
             choice => {
                 let mut excluded = vec![RWKV_TOOL_MARKER];
                 excluded.extend_from_slice(RWKV_TURN_STOPS);
@@ -263,9 +273,7 @@ impl StructuralTagBuilder for RwkvStructuralTagBuilder {
                         true,
                         choice == BuilderToolChoice::Forced || !ctx.options.parallel_tool_calls,
                     ),
-                    Format::optional(Format::or(
-                        RWKV_TURN_STOPS.iter().copied().map(Format::const_string).collect(),
-                    )),
+                    optional_turn_stop(),
                 ])
             }
         };

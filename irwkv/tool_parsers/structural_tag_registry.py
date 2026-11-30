@@ -360,6 +360,14 @@ def _rwkv_tool_tags(tools: list[FunctionToolParam]) -> list[TagFormat]:
     ]
 
 
+def _rwkv_optional_turn_stop() -> OptionalFormat:
+    return OptionalFormat(
+        content=OrFormat(
+            elements=[ConstStringFormat(value=stop) for stop in _RWKV_TURN_STOPS]
+        )
+    )
+
+
 @register_irwkv_structural_tag("rwkv")
 def get_rwkv_structural_tag(
     tools: list[FunctionToolParam],
@@ -373,9 +381,14 @@ def get_rwkv_structural_tag(
     tags = _rwkv_tool_tags(tools)
     if tool_choice == "auto":
         output = (
-            TriggeredTagsFormat(
-                triggers=[_RWKV_TOOL_CALL_TRIGGER],
-                tags=tags,
+            SequenceFormat(
+                elements=[
+                    TriggeredTagsFormat(
+                        triggers=[_RWKV_TOOL_CALL_TRIGGER],
+                        tags=tags,
+                    ),
+                    _rwkv_optional_turn_stop(),
+                ]
             )
             if tags
             else AnyTextFormat()
@@ -390,13 +403,7 @@ def get_rwkv_structural_tag(
                     at_least_one=True,
                     stop_after_first=tool_choice == "forced",
                 ),
-                OptionalFormat(
-                    content=OrFormat(
-                        elements=[
-                            ConstStringFormat(value=stop) for stop in _RWKV_TURN_STOPS
-                        ]
-                    )
-                ),
+                _rwkv_optional_turn_stop(),
             ]
         )
     return StructuralTag(format=output)
