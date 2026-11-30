@@ -53,6 +53,58 @@ fn rwkv_parser_ignores_unclosed_fence_after_complete_json_payload() {
 }
 
 #[test]
+fn rwkv_parser_flushes_malformed_call_immediately_and_blocks_later_calls() {
+    use super::test_utils::{split_by_chars, test_tools};
+
+    // Case 1: first block is unrecognized (malformed), followed by a valid call.
+    // The malformed block must flush as text as soon as it closes and later
+    // chunks must stream directly as text without calling another tool.
+    let invalid = "**Tool Call:**\n```json\n{\"name\":\"unknown\",\"arguments\":{}}\n```\n";
+    let trailing = "**Tool Call:**\n```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n```";
+    let mut parser = RwkvToolParser::create(&test_tools()).unwrap();
+    let mut committed = ToolParserOutput::default();
+    for chunk in split_by_chars(invalid, 5) {
+        parser.parse_into(chunk, &mut committed).unwrap();
+    }
+    assert_eq!(committed.normal_text(), invalid);
+    assert!(committed.calls().is_empty());
+
+    let mut after = ToolParserOutput::default();
+    for chunk in split_by_chars(trailing, 5) {
+        parser.parse_into(chunk, &mut after).unwrap();
+    }
+    assert_eq!(after.normal_text(), trailing);
+    assert!(after.calls().is_empty());
+    assert!(parser.finish().unwrap().events.is_empty());
+
+    // Case 2: valid call followed by invalid call and another valid call.
+    let valid_first = "**Tool Call:**\n```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n```\n";
+    let mut mixed = RwkvToolParser::create(&test_tools()).unwrap();
+    let mut mixed_out = ToolParserOutput::default();
+    for chunk in split_by_chars(&format!("{valid_first}{invalid}{trailing}"), 5) {
+        mixed.parse_into(chunk, &mut mixed_out).unwrap();
+    }
+    mixed_out.append(mixed.finish().unwrap());
+    assert_eq!(mixed_out.calls().len(), 1);
+    assert_eq!(mixed_out.calls()[0].arguments, "{\"city\":\"Paris\"}");
+    assert!(mixed_out.normal_text().is_empty());
+}
+
+#[test]
+fn rwkv_parser_reset_recovers_open_fence_and_payload() {
+    use super::test_utils::test_tools;
+
+    let mut parser = RwkvToolParser::create(&test_tools()).unwrap();
+    let prefix = "Checking.\n";
+    let partial =
+        "**Tool Call:**\n```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par";
+    let out = parser.parse_chunk(&format!("{prefix}{partial}")).unwrap();
+    assert_eq!(out.normal_text(), prefix);
+    assert!(out.calls().is_empty());
+    assert_eq!(parser.reset(), partial);
+}
+
+#[test]
 fn rwkv_visible_grammar_preserves_native_turn_stops_and_parallel_flag() {
     use expect_test::expect;
     use xgrammar_structural_tag::ToolChoice;

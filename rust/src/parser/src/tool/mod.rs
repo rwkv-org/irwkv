@@ -8,7 +8,8 @@ pub(crate) mod error;
 mod parameters;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
-use std::collections::{BTreeMap, btree_map};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, btree_map};
 
 pub use error::{Result, ToolParserError};
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
@@ -218,7 +219,18 @@ pub trait ToolParser: Send {
 }
 
 const RWKV_TOOL_MARKER: &str = "**Tool Call:**";
+const RWKV_JSON_FENCE_START: &str = "```json";
+const RWKV_JSON_FENCE_END: &str = "```";
 const RWKV_TURN_STOPS: &[&str] = &["✿", "\nUser:", "\n### User"];
+
+fn partial_tag_overlap(text: &str, tag: &str) -> usize {
+    (1..tag.len().min(text.len() + 1))
+        .rev()
+        .find(|&n| {
+            text.is_char_boundary(text.len() - n) && tag.starts_with(&text[text.len() - n..])
+        })
+        .unwrap_or(0)
+}
 
 struct RwkvStructuralTagBuilder;
 
@@ -278,18 +290,70 @@ static RWKV_STRUCTURAL_TAG_BUILDER: RwkvStructuralTagBuilder = RwkvStructuralTag
 /// Parse RWKV's fenced JSON tool calls.
 pub struct RwkvToolParser {
     buffer: String,
-    tool_names: std::collections::HashSet<String>,
+    tool_prefix: Option<String>,
+    payload: String,
+    tool_names: HashSet<String>,
     tool_index: usize,
     saw_marker: bool,
+    blocked: bool,
+}
+
+impl RwkvToolParser {
+    fn parse_payload(&self, payload: &str) -> Option<(String, Value)> {
+        let value = serde_json::from_str::<Value>(payload).ok()?;
+        let name = value.get("name").and_then(Value::as_str)?;
+        if !self.tool_names.is_empty() && !self.tool_names.contains(name) {
+            return None;
+        }
+        let arguments = value.get("arguments")?;
+        let arguments = if let Some(text) = arguments.as_str() {
+            serde_json::from_str::<Value>(text).ok()?
+        } else {
+            arguments.clone()
+        };
+        if !arguments.is_object() {
+            return None;
+        }
+        Some((name.to_string(), arguments))
+    }
+
+    fn take_pending_text(&mut self) -> String {
+        let mut text = self.tool_prefix.take().unwrap_or_default();
+        text.push_str(&self.payload);
+        self.payload.clear();
+        text.push_str(&self.buffer);
+        self.buffer.clear();
+        text
+    }
+
+    fn flush_pending_tool_text(&mut self) -> String {
+        let pending = self.take_pending_text();
+        if self.tool_index == 0 {
+            pending
+        } else {
+            String::new()
+        }
+    }
+
+    fn block_further_tool_calls(&mut self, output: &mut ToolParserOutput) {
+        self.blocked = true;
+        let text = self.flush_pending_tool_text();
+        if !text.is_empty() {
+            output.push_text(text);
+        }
+    }
 }
 
 impl ToolParser for RwkvToolParser {
     fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
             buffer: String::new(),
+            tool_prefix: None,
+            payload: String::new(),
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_index: 0,
             saw_marker: false,
+            blocked: false,
         }))
     }
 
@@ -298,78 +362,92 @@ impl ToolParser for RwkvToolParser {
     }
 
     fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.blocked {
+            if self.tool_index == 0 {
+                output.push_text(chunk);
+            }
+            return Ok(());
+        }
+
         self.buffer.push_str(chunk);
-        loop {
-            let Some(marker) = self.buffer.find(RWKV_TOOL_MARKER) else {
-                let overlap = (1..=RWKV_TOOL_MARKER.len().min(self.buffer.len()))
-                    .rev()
-                    .find(|&n| {
-                        self.buffer.is_char_boundary(self.buffer.len() - n)
-                            && RWKV_TOOL_MARKER.starts_with(&self.buffer[self.buffer.len() - n..])
-                    })
-                    .unwrap_or(0);
-                let end = self.buffer.len() - overlap;
-                if !self.saw_marker {
-                    output.push_text(&self.buffer[..end]);
+        while !self.buffer.is_empty() {
+            if self.tool_prefix.is_none() {
+                let Some(marker) = self.buffer.find(RWKV_TOOL_MARKER) else {
+                    let end =
+                        self.buffer.len() - partial_tag_overlap(&self.buffer, RWKV_TOOL_MARKER);
+                    if end > 0 {
+                        if !self.saw_marker {
+                            output.push_text(&self.buffer[..end]);
+                        }
+                        self.buffer.drain(..end);
+                    }
+                    break;
+                };
+                if marker > 0 {
+                    if !self.saw_marker {
+                        output.push_text(&self.buffer[..marker]);
+                    }
+                    self.buffer.drain(..marker);
                 }
-                self.buffer.drain(..end);
-                break;
-            };
-            if !self.saw_marker {
-                output.push_text(&self.buffer[..marker]);
+                self.saw_marker = true;
+                let rest = &self.buffer[RWKV_TOOL_MARKER.len()..];
+                let stripped = rest.trim_start();
+                if stripped.is_empty() {
+                    break;
+                }
+                if !stripped.starts_with(RWKV_JSON_FENCE_START) {
+                    if RWKV_JSON_FENCE_START.starts_with(stripped) {
+                        break;
+                    }
+                    self.block_further_tool_calls(output);
+                    break;
+                }
+                let payload_start =
+                    self.buffer.len() - stripped.len() + RWKV_JSON_FENCE_START.len();
+                self.tool_prefix = Some(self.buffer[..payload_start].to_string());
+                self.buffer.drain(..payload_start);
             }
-            self.saw_marker = true;
-            if marker > 0 {
-                self.buffer.drain(..marker);
-            }
-            let rest = &self.buffer[RWKV_TOOL_MARKER.len()..];
-            let Some(fence) = rest.find("```json") else {
+
+            let Some(fence_end) = self.buffer.find(RWKV_JSON_FENCE_END) else {
+                let payload_end =
+                    self.buffer.len() - partial_tag_overlap(&self.buffer, RWKV_JSON_FENCE_END);
+                if payload_end > 0 {
+                    self.payload.push_str(&self.buffer[..payload_end]);
+                    self.buffer.drain(..payload_end);
+                }
                 break;
             };
-            if !rest[..fence].trim().is_empty() {
-                break;
-            }
-            let payload_start = RWKV_TOOL_MARKER.len() + fence + "```json".len();
-            let Some(fence_end) = self.buffer[payload_start..].find("```") else {
-                break;
-            };
-            let end = payload_start + fence_end;
-            let Ok(value) = serde_json::from_str::<Value>(self.buffer[payload_start..end].trim())
-            else {
-                break;
-            };
-            let Some(name) = value.get("name").and_then(Value::as_str) else {
-                break;
-            };
-            if !self.tool_names.is_empty() && !self.tool_names.contains(name) {
-                break;
-            }
-            let Some(arguments) = value.get("arguments") else {
-                break;
-            };
-            let arguments = if let Some(text) = arguments.as_str() {
-                serde_json::from_str::<Value>(text).ok()
+
+            let raw_payload: Cow<'_, str> = if self.payload.is_empty() {
+                Cow::Borrowed(&self.buffer[..fence_end])
             } else {
-                Some(arguments.clone())
+                Cow::Owned(format!("{}{}", self.payload, &self.buffer[..fence_end]))
             };
-            let Some(arguments) = arguments.filter(Value::is_object) else {
+            let Some((name, arguments)) = self.parse_payload(raw_payload.trim()) else {
+                self.block_further_tool_calls(output);
                 break;
             };
             output.push_call(ToolCallDelta {
                 tool_index: self.tool_index,
-                name: Some(name.to_string()),
+                name: Some(name),
                 arguments: arguments.to_string(),
             });
             self.tool_index += 1;
-            self.buffer.drain(..end + 3);
+            self.tool_prefix = None;
+            self.payload.clear();
+            self.buffer.drain(..fence_end + RWKV_JSON_FENCE_END.len());
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        if self.tool_index == 0 {
-            output.push_text(&self.buffer);
+        let text = self.flush_pending_tool_text();
+        if !text.is_empty() {
+            output.push_text(text);
         }
         self.reset();
         Ok(output)
@@ -378,7 +456,8 @@ impl ToolParser for RwkvToolParser {
     fn reset(&mut self) -> String {
         self.tool_index = 0;
         self.saw_marker = false;
-        std::mem::take(&mut self.buffer)
+        self.blocked = false;
+        self.take_pending_text()
     }
 }
 
