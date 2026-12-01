@@ -101,6 +101,56 @@ fn rwkv_visible_grammar_preserves_native_turn_stops_and_parallel_flag() {
     );
 }
 
+#[test]
+fn rwkv_visible_grammar_auto_single_call_preserves_native_turn_stops() {
+    use expect_test::expect;
+    use xgrammar_structural_tag::ToolChoice;
+
+    use super::test_utils::test_tools;
+    use crate::output_grammar::test_utils::outline;
+    use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
+
+    let tools = &test_tools()[..1];
+    let parser = RwkvToolParser::create(tools).unwrap();
+    let auto_choice = ToolChoice::auto();
+
+    let single = parser
+        .build_visible_format(&OutputGrammarContext {
+            tools,
+            tool_choice: &auto_choice,
+            tool_strict_level: ToolStrictLevel::Function,
+            parallel_tool_calls: false,
+        })
+        .unwrap()
+        .unwrap();
+    expect![[r#"
+        sequence
+          triggered_tags [`**Tool Call:**`] stop_after_first
+            tag `**Tool Call:**\n\`\`\`json\n{"name": "get_weather", "arguments": ` json(any) `}\n\`\`\``
+          optional
+            or
+              `✿`
+              `\nUser:`
+              `\n### User`
+    "#]]
+    .assert_eq(&outline(&single));
+
+    let parallel = parser
+        .build_visible_format(&OutputGrammarContext {
+            tools,
+            tool_choice: &auto_choice,
+            tool_strict_level: ToolStrictLevel::Function,
+            parallel_tool_calls: true,
+        })
+        .unwrap()
+        .unwrap();
+    expect![[r#"
+        triggered_tags [`**Tool Call:**`]
+          tag `**Tool Call:**\n\`\`\`json\n{"name": "get_weather", "arguments": ` json(any) `}\n\`\`\``
+    "#]]
+    .assert_eq(&outline(&parallel));
+}
+
 struct DefaultParser;
 
 impl ToolParser for DefaultParser {

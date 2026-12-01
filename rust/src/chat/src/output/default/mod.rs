@@ -398,15 +398,33 @@ mod tests {
             let tag =
                 serde_json::to_value(xgrammar_structural_tag::StructuralTag::new(built.format))
                     .unwrap();
-            assert_eq!(tag["format"]["type"], "triggered_tags");
-            assert_eq!(
-                tag["format"]["triggers"],
-                serde_json::json!(["**Tool Call:**"])
-            );
-            assert_eq!(
-                tag["format"]["stop_after_first"].as_bool().unwrap_or(false),
-                !parallel
-            );
+            if parallel {
+                assert_eq!(tag["format"]["type"], "triggered_tags");
+                assert_eq!(
+                    tag["format"]["triggers"],
+                    serde_json::json!(["**Tool Call:**"])
+                );
+                assert!(!tag["format"]["stop_after_first"].as_bool().unwrap_or(false));
+            } else {
+                assert_eq!(tag["format"]["type"], "sequence");
+                let elements = tag["format"]["elements"].as_array().unwrap();
+                assert_eq!(elements.len(), 2);
+                assert_eq!(elements[0]["type"], "triggered_tags");
+                assert_eq!(
+                    elements[0]["triggers"],
+                    serde_json::json!(["**Tool Call:**"])
+                );
+                assert_eq!(elements[0]["stop_after_first"], serde_json::json!(true));
+                assert_eq!(elements[1]["type"], "optional");
+                assert_eq!(elements[1]["content"]["type"], "or");
+                let stop_values: Vec<&str> = elements[1]["content"]["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["value"].as_str().unwrap())
+                    .collect();
+                assert_eq!(stop_values, vec!["✿", "\nUser:", "\n### User"]);
+            }
         }
     }
 
