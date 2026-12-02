@@ -1381,6 +1381,7 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> None:
         super().__init__(kv_cache_spec, block_pool, **kwargs)
         self.mamba_cache_mode = kv_cache_spec.mamba_cache_mode
+        self.num_speculative_blocks = kv_cache_spec.num_speculative_blocks
         self.has_prefill_checkpoint_blocks = (
             self.mamba_cache_mode == "align"
             and kv_cache_spec.num_prefill_checkpoint_blocks > 0
@@ -1641,6 +1642,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # and don't schedule it in the current step.
             return self.block_pool.num_gpu_blocks + 1
         if self.mamba_cache_mode != "align":
+            num_tokens += self.block_size * self.num_speculative_blocks
             return super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
@@ -1656,7 +1658,9 @@ class MambaManager(SingleTypeKVCacheManager):
             # main model.
             num_tokens = num_tokens_main_model
 
-            num_required_blocks = cdiv(num_tokens, self.block_size)
+            num_required_blocks = (
+                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
+            )
             num_new_blocks = (
                 num_required_blocks
                 - len(new_computed_blocks)
@@ -1699,6 +1703,8 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._checkpoints.pop(request_id, None)
             if num_new_blocks > 0:
                 physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
+                if request_id not in self._allocated_block_reqs:
+                    physical_block_cap += self.num_speculative_blocks
                 num_new_blocks = min(num_new_blocks, physical_block_cap)
 
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
@@ -1711,6 +1717,7 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> list[KVCacheBlock]:
         assert isinstance(self.kv_cache_spec, MambaSpec)
         if self.mamba_cache_mode != "align":
+            num_tokens += self.block_size * self.num_speculative_blocks
             return super().allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model
             )
@@ -1719,7 +1726,9 @@ class MambaManager(SingleTypeKVCacheManager):
             # main model.
             num_tokens = num_tokens_main_model
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
-            num_required_blocks = cdiv(num_tokens, self.block_size)
+            num_required_blocks = (
+                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
+            )
             checkpoint_block = int(request_id in self._checkpoints)
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
@@ -1737,13 +1746,17 @@ class MambaManager(SingleTypeKVCacheManager):
                 blocks_allocated = request_id in self._allocated_block_reqs
                 # Record the last state block
                 if blocks_allocated:
-                    self.last_state_block_idx[request_id] = prev_block_len - 1
+                    self.last_state_block_idx[request_id] = (
+                        prev_block_len - 1 - self.num_speculative_blocks
+                    )
                 elif prev_block_len > 0:
                     # When a new request hits the prefix cache, the last block
                     # saves the hit state.
                     self.last_state_block_idx[request_id] = prev_block_len - 1
 
-                num_skipped_blocks = num_required_blocks - 1
+                num_skipped_blocks = (
+                    num_required_blocks - 1 - self.num_speculative_blocks
+                )
                 # null blocks
                 if prev_block_len < num_skipped_blocks:
                     # minus the internal checkpoint block
@@ -1753,10 +1766,22 @@ class MambaManager(SingleTypeKVCacheManager):
                         [self._null_block for _ in range(prev_block_len, null_end)]
                     )
 
+                if blocks_allocated:
+                    for idx in range(
+                        prev_block_len - self.num_speculative_blocks,
+                        min(prev_block_len, num_skipped_blocks - checkpoint_block),
+                    ):
+                        block = req_blocks[idx]
+                        assert self.block_pool.is_block_writable(block)
+                        req_blocks.append(block)
+                        req_blocks[idx] = self._null_block
+
                 num_new_blocks = max(num_required_blocks - len(req_blocks), 0)
                 if has_partial_hit:
                     num_new_blocks = max(num_new_blocks, 0) + 1
                 max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
+                if not blocks_allocated:
+                    max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
                 new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
                 returned_blocks = req_blocks[prev_block_len:]

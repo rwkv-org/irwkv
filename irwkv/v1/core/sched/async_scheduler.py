@@ -30,7 +30,16 @@ class AsyncScheduler(Scheduler):
             scheduler_output.pending_structured_output_tokens |= (
                 request.use_structured_output and request.num_output_placeholders > 0
             )
-            request.num_output_placeholders += self.num_sampled_tokens_per_step
+            drafts = scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
+            request.num_output_placeholders += self.num_sampled_tokens_per_step + len(
+                drafts
+            )
+            if (
+                self.num_spec_tokens
+                and not request.use_structured_output
+                and not self._speculation_uses_trace
+            ):
+                request.spec_token_ids = [-1] * self.num_spec_tokens
 
             request.next_decode_eligible_step = self.current_step + self.decode_stagger
 

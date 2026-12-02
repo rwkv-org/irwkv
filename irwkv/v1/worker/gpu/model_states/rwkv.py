@@ -3,7 +3,7 @@
 """MRV2 request state for RWKV recurrent-state lifecycle management."""
 
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -13,6 +13,7 @@ import torch.nn as nn
 from irwkv.config import IrwkvConfig
 from irwkv.model_executor.models.rwkv import _load_flashrwkv2
 from irwkv.sampling_params import SamplingParams
+from irwkv.triton_utils import tl, triton
 from irwkv.utils.torch_utils import async_tensor_h2d
 from irwkv.v1.core.sched.output import NewRequestData
 from irwkv.v1.kv_cache_interface import KVCacheConfig
@@ -25,16 +26,15 @@ from irwkv.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from irwkv.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 from irwkv.v1.worker.gpu.sample.output import SamplerOutput
 from irwkv.v1.worker.gpu.sample.sampler import Sampler
+from irwkv.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+    SpeculativeCudaGraph,
+)
 from irwkv.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 
 
-def _finishes_prefill(input_batch: InputBatch) -> np.ndarray:
-    num_reqs = input_batch.num_reqs
-    return (
-        input_batch.num_computed_prefill_tokens_np[:num_reqs]
-        + input_batch.num_scheduled_tokens[:num_reqs]
-        >= input_batch.prefill_len_np[:num_reqs]
-    )
+def _sampling_graph_capacities(max_num_reqs: int) -> list[int]:
+    capacities = (1, 2, 4, 8, 16, 32, 64, 128, 256, 320, 512)
+    return [size for size in capacities if size < max_num_reqs] + [max_num_reqs]
 
 
 class _RwkvSamplingGraph:
@@ -148,9 +148,7 @@ class RwkvSampler(Sampler):
         self._graph_cu_num_logits = UvaBackedTensor(max_num_reqs + 1, dtype=torch.int32)
         self._sampling_graphs: dict[int, _RwkvSamplingGraph] = {}
         if capture_graphs:
-            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_batch_capacities
-
-            for capacity in mtp_batch_capacities(max_num_reqs):
+            for capacity in _sampling_graph_capacities(max_num_reqs):
                 self._sampling_graphs[capacity] = _RwkvSamplingGraph(
                     model,
                     self._sample,
@@ -190,7 +188,11 @@ class RwkvSampler(Sampler):
             return None
 
         num_reqs = input_batch.num_reqs
-        finishes_prefill = _finishes_prefill(input_batch)
+        finishes_prefill = (
+            input_batch.num_computed_prefill_tokens_np[:num_reqs]
+            + input_batch.num_scheduled_tokens[:num_reqs]
+            >= input_batch.prefill_len_np[:num_reqs]
+        )
         active_rows_np = np.flatnonzero(finishes_prefill)
         num_active = len(active_rows_np)
         if num_active == 0:
@@ -400,7 +402,12 @@ class RwkvSampler(Sampler):
             raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
 
         num_reqs = input_batch.num_reqs
-        active_rows_np = np.flatnonzero(_finishes_prefill(input_batch))
+        finishes_prefill = (
+            input_batch.num_computed_prefill_tokens_np[:num_reqs]
+            + input_batch.num_scheduled_tokens[:num_reqs]
+            >= input_batch.prefill_len_np[:num_reqs]
+        )
+        active_rows_np = np.flatnonzero(finishes_prefill)
         num_active = len(active_rows_np)
         if num_active == 0:
             sampled = torch.zeros(num_reqs, dtype=torch.int64, device=logits.device)
@@ -411,9 +418,12 @@ class RwkvSampler(Sampler):
             )
             return sampled, scores
 
-        active_slots_np, active_rows, active_slots, active_slots_i64 = (
-            self._stage_active(active_rows_np, idx_mapping, idx_mapping_np)
-        )
+        active_slots_np = idx_mapping_np[active_rows_np]
+        self._active_rows.np[:num_active] = active_rows_np
+        self._active_slots.np[:num_active] = active_slots_np
+        active_rows = self._active_rows.copy_to_uva(num_active)
+        active_slots = self._active_slots.copy_to_uva(num_active)
+        active_slots_i64 = idx_mapping[active_rows]
         active_logits = logits if num_active == num_reqs else logits[active_rows]
         active_logits = self._apply_logits_processors(
             active_logits,
@@ -458,6 +468,58 @@ class RwkvSampler(Sampler):
         return sampled, scores
 
 
+@triton.jit
+def _align_state_transfer(
+    Slots,
+    Columns,
+    Accepted,
+    Computed,
+    Queries,
+    Table,
+    Sources,
+    Destinations,
+    Active,
+    TableStride: tl.constexpr,
+    Rows: tl.constexpr,
+    BlockSize: tl.constexpr,
+    Tile: tl.constexpr,
+    Postprocess: tl.constexpr,
+):
+    rows = tl.arange(0, Tile)
+    valid = rows < Rows
+    slots = tl.load(Slots + rows, valid, 0)
+    old = tl.load(Columns + slots, valid, -1)
+    accepted = tl.load(Accepted + slots, valid, 1)
+    computed = tl.load(Computed + slots, valid, 0)
+    if Postprocess:
+        boundary = computed // BlockSize * BlockSize
+        first = computed - accepted + 1
+        src_col = old + boundary - first
+        dst_col = boundary // BlockSize - 1
+        move = valid & (old >= 0) & (boundary > 0) & (boundary >= first)
+        # A boundary in the running base slot is necessarily the last accepted row.
+        tl.store(Accepted + slots, 1, move & (dst_col == old))
+    else:
+        start = tl.load(Queries + rows, valid, 0)
+        end = tl.load(Queries + rows + 1, valid, 0)
+        dst_col = (computed + end - start - 1) // BlockSize
+        src_col = old + accepted - 1
+        move = valid & (old != dst_col)
+        tl.store(Columns + slots, dst_col, valid)
+        tl.store(Accepted + slots, 1, move)
+
+    # The reserved null slot contains the initial zero state.
+    source = tl.load(
+        Table + rows.to(tl.int64) * TableStride + src_col, move & (old >= 0), 0
+    )
+    destination = tl.load(Table + rows.to(tl.int64) * TableStride + dst_col, move, 0)
+    move &= (destination > 0) & (source != destination)
+    prefix = tl.cumsum(move.to(tl.int32))
+    tl.store(Sources + prefix - 1, source, move)
+    tl.store(Destinations + prefix - 1, destination, move)
+    tl.store(Active, tl.sum(move.to(tl.int32), 0))
+
+
 class RwkvModelState(DefaultModelState):
     """Route scheduler block lifecycle events through FlashRWKV2 state handles."""
 
@@ -481,23 +543,32 @@ class RwkvModelState(DefaultModelState):
         self._rwkv_group_id: int | None = None
         self._sampler: RwkvSampler | None = None
         self._model = model
-        self.mtp_depth = getattr(model.config, "mtp_depth", 0)
-        self.mtp_max_batch_size = self._state_layer.mtp_max_batch_size
-        self.mtp_speculator = None
-        self._mtp_eligible_mask = np.zeros(self.max_num_reqs, dtype=bool)
-        self._mtp_verify_slots: torch.Tensor | None = None
+        self._speculative = irwkv_config.speculative_config is not None
+        self._rosa_postprocess_graph: SpeculativeCudaGraph | None = None
+        if self._speculative:
+            self.num_accepted_tokens_gpu = torch.ones(
+                self.max_num_reqs, dtype=torch.int32, device=device
+            )
+            self._state_layer.num_accepted_tokens_gpu = self.num_accepted_tokens_gpu
+            if self._align_mode:
+                self._state_block_columns_gpu = torch.full_like(
+                    self.num_accepted_tokens_gpu, -1
+                )
+                self._align_sources = torch.zeros_like(self.num_accepted_tokens_gpu)
+                self._align_destinations = torch.zeros_like(self._align_sources)
+                self._align_active = self._align_sources.new_zeros(1)
+                self._align_cu = torch.arange(
+                    self.max_num_reqs + 1, dtype=torch.int32, device=device
+                )
+                self._align_block_table: torch.Tensor | None = None
         cudagraph_mode = irwkv_config.compilation_config.cudagraph_mode
         self._capture_sampling_graphs = bool(
             cudagraph_mode is not None and cudagraph_mode.has_full_cudagraphs()
         )
-        if self.mtp_depth:
-            from irwkv.v1.worker.gpu.rwkv_mtp_spec import RwkvMtpSpeculator
-
-            self.mtp_speculator = RwkvMtpSpeculator(
-                model, self.mtp_max_batch_size, self._capture_sampling_graphs
-            )
 
     def custom_sampler(self, sampler: Any) -> Any:
+        if self._speculative:
+            return None
         self._sampler = RwkvSampler(
             sampler,
             self._model,
@@ -524,13 +595,25 @@ class RwkvModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        if self.mtp_speculator is not None:
-            from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_eligible
-
-            params = new_req_data.sampling_params
-            self._mtp_eligible_mask[req_index] = params is not None and mtp_eligible(
-                params, self._model.config.vocab_size
-            )
+        if self._speculative:
+            self.num_accepted_tokens_gpu[req_index : req_index + 1].fill_(1)
+            if self._align_mode:
+                self._state_block_columns_gpu[req_index : req_index + 1].fill_(
+                    (new_req_data.num_computed_tokens - 1) // self._block_size
+                )
+        rosa_state = getattr(self._state_layer, "rosa_state", None)
+        if rosa_state is not None:
+            prefix_len = new_req_data.num_computed_tokens
+            if prefix_len:
+                token_ids = new_req_data.prefill_token_ids
+                if token_ids is None:
+                    token_ids = new_req_data.prompt_token_ids
+                assert token_ids is not None
+                prefix = async_tensor_h2d(
+                    token_ids[:prefix_len], dtype=torch.int32, device=self.device
+                )
+                rosa_state.tokens[req_index, :prefix_len].copy_(prefix)
+            rosa_state.lengths[req_index : req_index + 1].fill_(prefix_len)
         if self._sampler is not None:
             self._sampler.stage_request(req_index, new_req_data.req_id)
         self._state_block_columns[req_index] = (
@@ -573,66 +656,33 @@ class RwkvModelState(DefaultModelState):
             return torch.as_tensor(coordinates, dtype=torch.int64)
         return async_tensor_h2d(coordinates, dtype=torch.int64, device=self.device)
 
-    def prepare_attn(self, input_batch, *args, **kwargs):
-        result = super().prepare_attn(input_batch, *args, **kwargs)
-        if input_batch.spec_verify_rows is None:
-            return result
-
-        from irwkv.v1.attention.backends.rwkv_attn import RwkvSpecMetadata
-
-        metadata = result[self._state_layer.prefix]
-        rows = input_batch.spec_verify_rows
-        starts = input_batch.query_start_loc_np[rows]
-        width = self.mtp_depth + 1
-        tokens = (starts[:, None] + np.arange(width)).reshape(-1)
-        mask = np.ones(input_batch.num_reqs, dtype=bool)
-        mask[rows] = False
-        metadata.spec = RwkvSpecMetadata(
-            self._stage_state_coordinates(tokens)[0],
-            self._stage_state_coordinates(np.flatnonzero(mask))[0],
+    def _migrate_align_state(
+        self, slots: torch.Tensor, computed: torch.Tensor, queries: torch.Tensor | None
+    ) -> None:
+        table = self._align_block_table
+        assert table is not None
+        rows = slots.numel()
+        sources = self._align_sources[:rows]
+        destinations = self._align_destinations[:rows]
+        _align_state_transfer[(1,)](
+            slots,
+            self._state_block_columns_gpu,
+            self.num_accepted_tokens_gpu,
+            computed,
+            queries,
+            table,
+            sources,
+            destinations,
+            self._align_active,
+            table.stride(0),
+            rows,
+            self._block_size,
+            triton.next_power_of_2(rows),
+            queries is None,
         )
-        self._mtp_verify_slots = metadata.state_indices.index_select(
-            0, self._stage_state_coordinates(rows)[0]
+        self._state_layer.copy_align_state_slots(
+            sources, destinations, self._align_active, self._align_cu[: rows + 1]
         )
-        assert metadata.is_live
-        return result
-
-    def verify_mtp(self, hidden_states, input_batch, sample, grammar_output):
-        assert self.mtp_speculator is not None and self._sampler is not None
-        assert self._mtp_verify_slots is not None
-        return self.mtp_speculator.verify(
-            hidden_states,
-            input_batch,
-            self._mtp_verify_slots,
-            sample,
-            grammar_output,
-            compute_nans=self._sampler.compute_nans,
-        )
-
-    def draft_mtp(self, hidden_states, batch, sampled, last):
-        assert self.mtp_speculator is not None and self._sampler is not None
-        if (
-            batch.num_reqs > self.mtp_max_batch_size
-            or not _finishes_prefill(batch).all()
-        ):
-            return None
-        slots = batch.idx_mapping_np
-        eligible = (
-            self._mtp_eligible_mask[slots]
-            & ~self._sampler.needs_logits_processing[slots]
-        )
-        rows_np = np.flatnonzero(eligible)
-        if not rows_np.size:
-            return None
-        rows = self._stage_state_coordinates(rows_np)[0]
-        tokens = sampled.sampled_token_ids[rows, sampled.num_sampled[rows].long() - 1]
-        drafts = self.mtp_speculator.draft(hidden_states[last[rows]], tokens)
-        return [batch.req_ids[row] for row in rows_np], batch.idx_mapping[rows], drafts
-
-    def finish_mtp_step(self, drafts, total_len, all_token_ids) -> None:
-        assert self.mtp_speculator is not None
-        _, slots, draft_ids = drafts
-        self.mtp_speculator.finish_step(draft_ids, slots, total_len, all_token_ids)
 
     def preprocess_state(
         self,
@@ -642,6 +692,17 @@ class RwkvModelState(DefaultModelState):
         num_computed_tokens: torch.Tensor,
     ) -> None:
         if not self._align_mode or input_batch.num_reqs == 0:
+            return
+
+        if getattr(self, "_speculative", False):
+            self._align_block_table = block_tables[
+                self._get_rwkv_group_id(kv_cache_config)
+            ]
+            self._migrate_align_state(
+                input_batch.idx_mapping,
+                num_computed_tokens,
+                input_batch.query_start_loc,
+            )
             return
 
         num_reqs = input_batch.num_reqs
@@ -675,17 +736,55 @@ class RwkvModelState(DefaultModelState):
         self._state_num_computed_tokens[req_indices] = computed + query_lens
         del num_computed_tokens
 
-    def align_spec_callback(
-        self, input_batch: InputBatch
-    ) -> Callable[[np.ndarray], None] | None:
-        rows = input_batch.spec_verify_rows
-        if not self._align_mode or rows is None:
-            return None
-        slots = input_batch.idx_mapping_np[rows]
-        scheduled = input_batch.num_scheduled_tokens[rows]
+    def capture_inner_cudagraphs(
+        self, input_buffers, block_tables, attn_groups, kv_cache_config
+    ) -> None:
+        rosa_state = getattr(self._state_layer, "rosa_state", None)
+        if (
+            self._speculative
+            and rosa_state is not None
+            and self._rosa_postprocess_graph is None
+        ):
+            self._rosa_advance_slots = torch.zeros(
+                self.max_num_reqs, device=self.device, dtype=torch.int32
+            )
+            self._rosa_advance_lens = torch.zeros_like(self._rosa_advance_slots)
+            self._rosa_advance_count = self._rosa_advance_slots.new_zeros(1)
 
-        def apply(num_sampled: np.ndarray) -> None:
-            # Synchronous MTP settles the preceding batch before advancing slots.
-            self._state_num_computed_tokens[slots] -= scheduled - num_sampled[rows]
+            def advance():
+                rosa_state.advance_slots_(
+                    self._rosa_advance_slots,
+                    self._rosa_advance_lens,
+                    num_active_sequences=self._rosa_advance_count,
+                )
 
-        return apply
+            self._rosa_postprocess_graph = SpeculativeCudaGraph(
+                self.device, advance, pool=None
+            )
+
+    def postprocess_speculative_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        computed_delta: torch.Tensor,
+        num_computed_tokens: torch.Tensor,
+    ) -> None:
+        self.num_accepted_tokens_gpu.index_copy_(
+            0, idx_mapping, num_sampled.clamp_min(1).to(torch.int32)
+        )
+        if self._align_mode:
+            self._migrate_align_state(idx_mapping, num_computed_tokens, None)
+            self._align_block_table = None
+        rosa_state = getattr(self._state_layer, "rosa_state", None)
+        if rosa_state is None:
+            return
+        if self._rosa_postprocess_graph is None:
+            rosa_state.lengths.index_add_(
+                0, idx_mapping, computed_delta.to(torch.int32)
+            )
+            return
+        count = idx_mapping.numel()
+        self._rosa_advance_slots[:count].copy_(idx_mapping)
+        self._rosa_advance_lens[:count].copy_(computed_delta)
+        self._rosa_advance_count.fill_(count)
+        self._rosa_postprocess_graph.replay()

@@ -1033,6 +1033,7 @@ def test_kv_cache_release_after_keep_pause_preserves_requests():
 
     core = object.__new__(EngineCore)
     core.scheduler = scheduler
+    core.irwkv_config = scheduler.irwkv_config
     core.model_executor = Mock(is_sleeping=False)
     core.mm_receiver_cache = None
     core.batch_queue = None
@@ -2192,6 +2193,8 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.recompute_kv_load_failures = False
     scheduler.defer_block_free = False
     scheduler.make_stats = Mock(return_value=None)
+    scheduler.log_stats = False
+    scheduler.num_spec_tokens = 0
     scheduler.max_model_len = 128
 
     def free_request(req: Request, delay_free_blocks: bool = False):

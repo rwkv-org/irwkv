@@ -47,7 +47,7 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
-        let rwkv_sampling_profiles = if model_type == "rwkv"
+        let rwkv_sampling_profiles = if (model_type == "rwkv" || model_type == "rwkv7s")
             && options.generation_config == irwkv_text::GenerationConfigMode::Auto
         {
             Some([

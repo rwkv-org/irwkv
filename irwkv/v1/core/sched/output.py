@@ -284,7 +284,8 @@ class SchedulerOutput:
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
 
-    spec_verify_req_ids: set[str] = field(default_factory=set)
+    # Request IDs mapped to scheduled speculative token placeholders.
+    scheduled_spec_decode_tokens: dict[str, list[int]] = field(default_factory=dict)
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

@@ -728,9 +728,16 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
-        return self.scheduler.reset_prefix_cache(
+        reset = self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+        if (
+            reset
+            and self.irwkv_config.model_config.architecture == "Rwkv7sForCausalLM"
+            and not self.scheduler.has_unfinished_requests()
+        ):
+            self.model_executor.collective_rpc("reset_recurrent_state")
+        return reset
 
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.

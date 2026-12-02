@@ -1390,3 +1390,27 @@ def supports_encoder_cudagraph(
     model: type[object] | object,
 ) -> TypeIs[type[SupportsEncoderCudaGraph]] | TypeIs[SupportsEncoderCudaGraph]:
     return isinstance(model, SupportsEncoderCudaGraph)
+
+
+class SupportsEagle(Protocol):
+    """Model interface for target-dependent EAGLE drafting."""
+
+    supports_eagle: ClassVar[Literal[True]] = True
+
+
+class SupportsEagle3(SupportsEagle, Protocol):
+    """Model interface for EAGLE-3 auxiliary target states."""
+
+    supports_eagle3: ClassVar[Literal[True]] = True
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None: ...
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]: ...
+
+
+def supports_eagle(model: type[object] | object) -> bool:
+    return getattr(model, "supports_eagle", False)
+
+
+def supports_eagle3(model: type[object] | object) -> bool:
+    return getattr(model, "supports_eagle3", False)

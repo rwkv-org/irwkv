@@ -950,6 +950,7 @@ class MambaSpec(KVCacheSpec):
     page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.CUSTOM
     mamba_cache_mode: str = "none"
+    num_speculative_blocks: int = 0
     num_prefill_checkpoint_blocks: int = 0
     prefill_checkpoint_alignment: int | None = None
     num_heads: int = 1
@@ -986,9 +987,11 @@ class MambaSpec(KVCacheSpec):
 
     def max_memory_usage_bytes(self, irwkv_config: IrwkvConfig) -> int:
         if irwkv_config.cache_config.mamba_cache_mode == "align":
-            return self.page_size_bytes * (2 + self.num_prefill_checkpoint_blocks)
+            return self.page_size_bytes * (
+                2 + self.num_prefill_checkpoint_blocks + self.num_speculative_blocks
+            )
         else:
-            return self.page_size_bytes
+            return self.page_size_bytes * (1 + self.num_speculative_blocks)
 
     def max_num_blocks_per_req(self, irwkv_config: IrwkvConfig, max_len: int) -> int:
         # Mamba state is replicated across DCP/PCP ranks, never sharded, so
@@ -999,7 +1002,7 @@ class MambaSpec(KVCacheSpec):
             # a time (earlier states are nulled out by remove_skipped_blocks),
             # so the row length must cover max_len rather than
             # max_memory_usage_bytes.
-            return cdiv(max_len, self.block_size)
+            return cdiv(max_len, self.block_size) + self.num_speculative_blocks
         return cdiv(self.max_memory_usage_bytes(irwkv_config), self.page_size_bytes)
 
     def is_uniform_with_collection(
@@ -1007,6 +1010,7 @@ class MambaSpec(KVCacheSpec):
     ) -> bool:
         return all(
             isinstance(spec, MambaSpec)
+            and spec.num_speculative_blocks == self.num_speculative_blocks
             and spec.num_prefill_checkpoint_blocks == self.num_prefill_checkpoint_blocks
             and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
             and spec.page_size_bytes == self.page_size_bytes

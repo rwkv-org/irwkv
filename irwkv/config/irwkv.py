@@ -46,6 +46,7 @@ from .parallel import ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
+from .speculative import SpeculativeConfig
 from .structured_outputs import StructuredOutputsConfig
 from .utils import SupportsHash, config, replace
 from .watermarking import WatermarkConfig
@@ -149,6 +150,8 @@ class IrwkvConfig:
     # try to download a model
     model_config: ModelConfig = None  # type: ignore[assignment]
     """Model configuration."""
+    speculative_config: SpeculativeConfig | None = None
+    """Configuration for speculative decoding."""
     lora_config: LoRAConfig | None = None
     """Runtime LoRA configuration."""
     cache_config: CacheConfig = Field(default_factory=CacheConfig)
@@ -237,6 +240,11 @@ class IrwkvConfig:
     remaining requests are aborted once the timeout is reached.
     """
 
+    @property
+    def num_speculative_tokens(self) -> int:
+        config = self.speculative_config
+        return config.num_speculative_tokens if config is not None else 0
+
     def compute_hash(self, include_version: bool = True) -> str:
         """WARNING: Whenever a new field is added to this config,
         ensure that it is included in the factors list if
@@ -270,6 +278,8 @@ class IrwkvConfig:
                 irwkv_factors.append(self.model_config.multimodal_config.compute_hash())
         else:
             irwkv_factors.append("None")
+        if self.speculative_config is not None:
+            irwkv_factors.append(repr(self.speculative_config))
         if self.cache_config:
             irwkv_factors.append(self.cache_config.compute_hash())
         else:
@@ -790,6 +800,25 @@ class IrwkvConfig:
 
         from irwkv.platforms import current_platform
         from irwkv.v1.executor.abstract import Executor
+
+        if self.speculative_config is not None:
+            spec = self.speculative_config
+            if (
+                self.model_config.architecture != "Rwkv7sForCausalLM"
+                or spec.method != "eagle3"
+            ):
+                raise ValueError(
+                    "Speculative decoding requires RWKV-7S and an EAGLE-3 draft"
+                )
+            parallel = self.parallel_config
+            if parallel.pipeline_parallel_size != 1 or getattr(
+                parallel, "enable_expert_parallel", False
+            ):
+                raise ValueError(
+                    "RWKV-7S EAGLE-3 requires PP=1 and no expert parallelism"
+                )
+            if self.watermark_config is not None:
+                raise ValueError("RWKV-7S EAGLE-3 does not support watermarking")
 
         executor_backend = self.parallel_config.distributed_executor_backend
         executor_class = Executor.get_class(self)

@@ -10,6 +10,7 @@ import irwkv.envs as envs
 from irwkv.compilation.cuda_graph import CUDAGraphStat
 from irwkv.logger import init_logger
 from irwkv.v1.metrics.cache_hit_source import CacheHitSource
+from irwkv.v1.spec_decode.metrics import SpecDecodingStats
 
 logger = init_logger(__name__)
 
@@ -241,6 +242,7 @@ class SchedulerStats:
     ec_connector_stats: dict[str, Any] | None = None
 
     cudagraph_stats: CUDAGraphStat | None = None
+    spec_decoding_stats: SpecDecodingStats | None = None
 
 
 @dataclass

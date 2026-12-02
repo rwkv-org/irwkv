@@ -200,6 +200,7 @@ class Worker(WorkerBase):
         # Buffers saved before sleep
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
         self._sleep_saved_parameters: dict[str, torch.Tensor] = {}
+        self._sleep_saved_speculator_tensors: dict[str, torch.Tensor] = {}
 
         # Weight transfer engine is created in `load_model` once the model
         # is available, since the engine needs a reference to the model.
@@ -257,6 +258,48 @@ class Worker(WorkerBase):
             model.get_parameter(name).copy_(value)
         self._sleep_saved_parameters.clear()
 
+    def _save_sleep_speculator_tensors(self, target_model: nn.Module) -> None:
+        speculator = getattr(self.model_runner, "speculator", None)
+        spec_model = getattr(speculator, "model", None)
+        if not isinstance(spec_model, nn.Module):
+            self._sleep_saved_speculator_tensors = {}
+            return
+        target_ptrs = {
+            t.data_ptr()
+            for t in (
+                *target_model.parameters(),
+                *target_model.buffers(),
+            )
+            if not t.is_cpu
+        }
+        saved: dict[str, torch.Tensor] = {}
+        for kind, items in (
+            ("param", spec_model.named_parameters()),
+            ("buffer", spec_model.named_buffers()),
+        ):
+            for name, tensor in items:
+                if not tensor.is_cpu and tensor.data_ptr() not in target_ptrs:
+                    saved[f"{kind}:{name}"] = tensor.detach().to("cpu").clone()
+        self._sleep_saved_speculator_tensors = saved
+
+    @torch.no_grad()
+    def _restore_sleep_speculator_tensors(self) -> None:
+        if not self._sleep_saved_speculator_tensors:
+            return
+        speculator = getattr(self.model_runner, "speculator", None)
+        spec_model = getattr(speculator, "model", None)
+        if isinstance(spec_model, nn.Module):
+            params = dict(spec_model.named_parameters())
+            buffers = dict(spec_model.named_buffers())
+            for key, value in self._sleep_saved_speculator_tensors.items():
+                kind, name = key.split(":", 1)
+                target = params.get(name) if kind == "param" else buffers.get(name)
+                if target is not None:
+                    target.data.copy_(value)
+        self._sleep_saved_speculator_tensors.clear()
+        if hasattr(self.model_runner, "reset_recurrent_state"):
+            self.model_runner.reset_recurrent_state()
+
     def sleep(self, level: int = 1) -> None:
         torch.accelerator.synchronize()
         free_bytes_before_sleep = torch.accelerator.get_memory_info()[0]
@@ -268,6 +311,7 @@ class Worker(WorkerBase):
             self._sleep_saved_buffers = {
                 name: buffer.cpu().clone() for name, buffer in model.named_buffers()
             }
+            self._save_sleep_speculator_tensors(model)
 
         self.sleep_mode_backend.suspend(level)
         if self.irwkv_config.model_config.enable_nccl_comm_suspend:
@@ -305,6 +349,8 @@ class Worker(WorkerBase):
                 if name in self._sleep_saved_buffers:
                     buffer.data.copy_(self._sleep_saved_buffers[name].data)
             self._sleep_saved_buffers = {}
+        if wake_weights and self._sleep_saved_speculator_tensors:
+            self._restore_sleep_speculator_tensors()
 
         self.synchronize_device()
 
@@ -1010,6 +1056,9 @@ class Worker(WorkerBase):
     def reset_mm_cache(self) -> None:
         self.model_runner.reset_mm_cache()
 
+    def reset_recurrent_state(self) -> None:
+        self.model_runner.reset_recurrent_state()
+
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
 
@@ -1419,6 +1468,7 @@ class Worker(WorkerBase):
                 self._weight_update_active = False
 
         self.model_runner.reset_lora_state()
+        self.model_runner.reset_recurrent_state()
 
     def shutdown(self) -> None:
         gc.unfreeze()

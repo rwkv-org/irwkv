@@ -474,6 +474,30 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             idx: [model_name, str(idx)] for idx in engine_indexes
         }
         per_engine_labelvalues = self.per_engine_labelvalues
+        self.spec_decode_counters = {}
+        self.spec_decode_accept_by_pos = {}
+        if irwkv_config.speculative_config is not None:
+            for name in ("num_drafts", "num_draft_tokens", "num_accepted_tokens"):
+                counter = self._counter_cls(
+                    name=f"irwkv:spec_decode_{name}",
+                    documentation=f"Speculative decoding {name.replace('_', ' ')}.",
+                    labelnames=labelnames,
+                )
+                self.spec_decode_counters[name] = create_metric_per_engine(
+                    counter, per_engine_labelvalues
+                )
+            counter = self._counter_cls(
+                name="irwkv:spec_decode_num_accepted_tokens_per_pos",
+                documentation="Accepted draft tokens by position.",
+                labelnames=[*labelnames, "position"],
+            )
+            self.spec_decode_accept_by_pos = {
+                idx: [
+                    counter.labels(*values, str(pos))
+                    for pos in range(irwkv_config.num_speculative_tokens)
+                ]
+                for idx, values in per_engine_labelvalues.items()
+            }
 
         self.kv_connector_prom = self._kv_connector_cls(
             irwkv_config, labelnames, per_engine_labelvalues
@@ -1049,6 +1073,16 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
+            draft_stats = scheduler_stats.spec_decoding_stats
+            if draft_stats is not None:
+                for name, counters in self.spec_decode_counters.items():
+                    counters[engine_idx].inc(getattr(draft_stats, name))
+                for counter, count in zip(
+                    self.spec_decode_accept_by_pos[engine_idx],
+                    draft_stats.num_accepted_tokens_per_pos,
+                    strict=True,
+                ):
+                    counter.inc(count)
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )

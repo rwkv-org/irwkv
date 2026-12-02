@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from itertools import islice
+from typing import Any
+
+import torch
+from torch import nn
+
+from irwkv.config import IrwkvConfig
+from irwkv.distributed import get_pp_group
+from irwkv.model_executor.layers.fused_moe import fused_moe
+from irwkv.sequence import IntermediateTensors
+from irwkv.v1.attention.backends.rwkv_attn import (
+    RwkvAttentionMetadata,
+    get_rwkv_metadata,
+)
+
+from .interfaces import SupportsEagle3
+from .rwkv import (
+    RwkvDecoderLayer,
+    RwkvForCausalLM,
+    RwkvModel,
+    RwkvStateLayer,
+    _load_flashrwkv2,
+)
+from .utils import make_empty_intermediate_tensors_factory
+
+
+class Rwkv7sStateLayer(RwkvStateLayer):
+    def __init__(
+        self, irwkv_config: IrwkvConfig, num_local_layers: int, prefix: str
+    ) -> None:
+        super().__init__(irwkv_config, num_local_layers, prefix)
+        self._rosa_eager_tickets: dict[tuple[int, int, int], tuple[tuple, object]] = {}
+        self.num_speculative_blocks = irwkv_config.num_speculative_tokens
+        self.max_num_reqs = irwkv_config.scheduler_config.max_num_seqs
+        self.rosa_state = _load_flashrwkv2().prepare_cmix_rosa_state(
+            2 * self.max_num_reqs,
+            irwkv_config.model_config.max_model_len + self.num_speculative_blocks + 2,
+            device=irwkv_config.device_config.device,
+        )
+
+    def clear_kv_cache(self) -> None:
+        super().clear_kv_cache()
+        self.rosa_state.lengths.zero_()
+        self._rosa_eager_tickets.clear()
+
+    def _prepare_rosa_ticket(self, metadata: RwkvAttentionMetadata) -> object:
+        flashrwkv2 = _load_flashrwkv2()
+        slots = metadata.rosa_slot_indices
+        assert slots is not None
+        if metadata.is_live:
+            return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
+                metadata.cu_seqlens,
+                slots,
+                state_pool_size=self.rosa_state.lengths.numel(),
+                token_capacity=metadata.token_capacity,
+                sequence_capacity=metadata.sequence_capacity,
+                max_seqlen_capacity=metadata.max_seqlen_capacity,
+                num_active_tokens=metadata.num_active_tokens,
+                num_active_sequences=metadata.num_active_sequences,
+            )
+        return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
+            metadata.cu_seqlens,
+            slots,
+            state_pool_size=self.rosa_state.lengths.numel(),
+            total_tokens=metadata.token_capacity,
+            max_seqlen=metadata.max_seqlen,
+        )
+
+    def warmup_live_metadata(self, metadata: RwkvAttentionMetadata) -> None:
+        super().warmup_live_metadata(metadata)
+        metadata.rosa_ticket = self._prepare_rosa_ticket(metadata)
+
+    def _rosa_ticket(self, metadata: RwkvAttentionMetadata) -> object:
+        descriptor = (
+            metadata.sequence_capacity,
+            metadata.token_capacity,
+            metadata.max_seqlen_capacity,
+        )
+        if metadata.retain_ticket and torch.cuda.is_current_stream_capturing():
+            # Replaying the graph must refresh the provider's metadata snapshots.
+            ticket = self._prepare_rosa_ticket(metadata)
+            self._live_graph_tickets.append(ticket)
+            return ticket
+        if metadata.rosa_ticket is not None:
+            return metadata.rosa_ticket
+        if metadata.rosa_live_layout is None:
+            return self._prepare_rosa_ticket(metadata)
+
+        # The provider snapshots values and binds the ticket to this CUDA stream.
+        # Reuse an eager ticket only while its inputs and layout are identical.
+        queries, slots = metadata.rosa_live_layout
+        key = (
+            id(metadata.cu_seqlens),
+            id(metadata.rosa_slot_indices),
+            torch.cuda.current_stream(metadata.cu_seqlens.device),
+            queries.numpy().tobytes(),
+            slots.tobytes() if slots is not None else None,
+        )
+        cached = self._rosa_eager_tickets.get(descriptor)
+        if cached is None or cached[0] != key:
+            cached = (key, self._prepare_rosa_ticket(metadata))
+            self._rosa_eager_tickets[descriptor] = cached
+        return cached[1]
+
+    def compute_rosa(
+        self, input_ids: torch.Tensor, metadata: RwkvAttentionMetadata
+    ) -> torch.Tensor:
+        flashrwkv2 = _load_flashrwkv2()
+        ticket = self._rosa_ticket(metadata)
+        slots = metadata.rosa_slot_indices
+        return flashrwkv2.infer_cmix_rosa_forward_varlen(
+            input_ids,
+            state=self.rosa_state,
+            cu_seqlens=metadata.cu_seqlens,
+            state_indices=slots,
+            max_seqlen=metadata.max_seqlen,
+            validated_metadata=ticket,
+            commit=self.num_speculative_blocks == 0,
+        )
+
+
+class Rwkv7sMLP(nn.Module):
+    def __init__(self, hidden: int, intermediate: int) -> None:
+        super().__init__()
+        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.up_proj(hidden_states).relu().square())
+
+
+class Rwkv7sTopkRouter(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.norm_topk_prob = config.norm_topk_prob
+        self.weight = nn.Parameter(
+            torch.empty(config.num_experts, config.hidden_size, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "e_score_correction_bias",
+            torch.zeros(config.num_experts, dtype=torch.float32),
+        )
+
+
+class Rwkv7sExperts(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        experts = config.num_experts
+        hidden = config.hidden_size
+        intermediate = config.moe_intermediate_size
+        self.up_proj = nn.Parameter(torch.empty(experts, intermediate, hidden))
+        self.down_proj = nn.Parameter(torch.empty(experts, hidden, intermediate))
+
+    def forward(self, hidden_states, topk_ids, topk_weights):
+        return fused_moe(
+            hidden_states, self.up_proj, self.down_proj, topk_weights, topk_ids
+        )
+
+
+class Rwkv7sFeedForward(nn.Module):
+    def __init__(self, config: Any, prefix: str) -> None:
+        super().__init__()
+        hidden, rank = config.hidden_size, config.deep_embed_dim
+        self.x_k = nn.Parameter(torch.empty(hidden))
+        self.gate = Rwkv7sTopkRouter(config)
+        self.experts = Rwkv7sExperts(config)
+        self.shared_experts = Rwkv7sMLP(hidden, config.shared_expert_intermediate_size)
+        self.s_emb = nn.Embedding(config.vocab_size, rank * rank)
+        self.s1 = nn.Parameter(torch.empty(hidden, rank))
+        self.s2 = nn.Parameter(torch.empty(rank, hidden))
+        self.s0 = nn.Parameter(torch.empty(hidden))
+        self.rosa_emb = nn.Embedding(config.vocab_size, config.rosa_dim)
+        self.rosa_proj = nn.Linear(config.rosa_dim, hidden, bias=False)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        layer_norm: nn.LayerNorm,
+        feed_forward_shift: torch.Tensor,
+        metadata: RwkvAttentionMetadata,
+        input_ids: torch.Tensor,
+        rosa_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        flashrwkv2 = _load_flashrwkv2()
+        summed, normed, mixed, weights, experts, _, _ = (
+            flashrwkv2.infer_cmix_postnorm_tokenshift_forward_varlen(
+                hidden_states,
+                residual,
+                layer_norm.weight,
+                layer_norm.bias,
+                self.x_k,
+                self.gate.weight,
+                self.gate.top_k,
+                shift_state_pool=feed_forward_shift,
+                cu_seqlens=metadata.cu_seqlens,
+                state_indices=metadata.state_indices,
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+                routed_scaling_factor=self.gate.routed_scaling_factor,
+                norm_topk_prob=self.gate.norm_topk_prob,
+                max_seqlen=metadata.max_seqlen,
+                eps=layer_norm.eps,
+                validated_metadata=metadata.validated_metadata,
+            )
+        )
+        output = flashrwkv2.infer_cmix_deepembed_rosa_forward_varlen(
+            self.experts(mixed, experts, weights),
+            self.shared_experts(mixed),
+            normed=normed,
+            input_ids=input_ids,
+            s_emb=self.s_emb.weight,
+            s1=self.s1,
+            s2=self.s2,
+            s0=self.s0,
+            rosa_tokens=rosa_tokens,
+            rosa_emb=self.rosa_emb.weight,
+            rosa_proj=self.rosa_proj.weight,
+        )
+        return output, summed
+
+
+class Rwkv7sDecoderLayer(RwkvDecoderLayer):
+    feed_forward_cls = Rwkv7sFeedForward
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        v_first: torch.Tensor | None,
+        state: tuple[torch.Tensor, object, torch.Tensor] | None,
+        metadata: RwkvAttentionMetadata | None,
+        state_dtype: torch.dtype,
+        input_ids: torch.Tensor | None = None,
+        rosa_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if metadata is None:
+            # The profile run has no cache allocation yet.
+            receptance, _ = self.linear_attn.r_proj(hidden_states)
+            key, _ = self.linear_attn.k_proj(hidden_states)
+            value, _ = self.linear_attn.v_proj(hidden_states)
+            mixed, _ = self.linear_attn.o_proj(receptance + key + value)
+            scores, routes = (mixed.float() @ self.mlp.gate.weight.T).topk(
+                self.mlp.gate.top_k
+            )
+            hidden_states = self.mlp.experts(mixed, routes, scores.sigmoid())
+            return hidden_states + self.mlp.shared_experts(mixed), residual, value
+
+        assert state is not None and input_ids is not None and rosa_tokens is not None
+        attention_shift, wkv_state, feed_forward_shift = state
+        attention_output, residual, v_first = self.linear_attn(
+            hidden_states,
+            residual,
+            self.input_layernorm,
+            v_first,
+            attention_shift,
+            wkv_state,
+            metadata,
+            state_dtype,
+        )
+        hidden_states, residual = self.mlp(
+            residual,
+            attention_output,
+            self.post_attention_layernorm,
+            feed_forward_shift,
+            metadata,
+            input_ids,
+            rosa_tokens,
+        )
+        return hidden_states, residual, v_first
+
+
+class Rwkv7sModel(RwkvModel):
+    architecture_version = "rwkv7s"
+    decoder_layer_cls = Rwkv7sDecoderLayer
+    state_layer_cls = Rwkv7sStateLayer
+
+    def __init__(self, *, irwkv_config: IrwkvConfig, prefix: str) -> None:
+        super().__init__(irwkv_config=irwkv_config, prefix=prefix)
+        self.loop_gate = nn.Parameter(
+            torch.zeros(self.config.hidden_size, dtype=torch.float32)
+        )
+        self.set_aux_hidden_state_layers(())
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.aux_hidden_state_layers = layers
+        keys = [
+            "hidden_states",
+            "residual",
+            "v_first",
+            "prelude_hidden",
+            "prelude_residual",
+            *(f"aux_{i}" for i in dict.fromkeys(layers)),
+        ]
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            keys, self.config.hidden_size
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if get_pp_group().is_first_rank:
+            hidden_states = self._embed(input_ids, inputs_embeds)
+            residual = torch.zeros_like(hidden_states)
+            v_first = None
+            prelude_hidden, prelude_residual = hidden_states, residual
+        else:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+            v_first = intermediate_tensors["v_first"]
+            prelude_hidden = intermediate_tensors["prelude_hidden"]
+            prelude_residual = intermediate_tensors["prelude_residual"]
+
+        metadata = get_rwkv_metadata()
+        rosa_tokens = None
+        if metadata is not None:
+            assert input_ids is not None
+            if metadata.validated_metadata is None:
+                metadata.validated_metadata = self.rwkv_state.prepare_metadata_ticket(
+                    metadata
+                )
+            rosa_tokens = self.rwkv_state.compute_rosa(input_ids, metadata)
+
+        aux_hidden_states = {}
+        if not get_pp_group().is_first_rank:
+            assert intermediate_tensors is not None
+            aux_hidden_states = {
+                idx: intermediate_tensors[f"aux_{idx}"]
+                for idx in self.aux_hidden_state_layers
+                if idx < self.start_layer
+            }
+        loop_start = self.config.loop_layer_index_start
+        loop_mid = (loop_start + self.config.loop_layer_index_end) // 2
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer), self.start_layer
+        ):
+            state = (
+                None
+                if metadata is None
+                else self.rwkv_state.get_layer_state(idx - self.start_layer)
+            )
+            hidden_states, residual, v_first = layer(
+                hidden_states,
+                residual,
+                v_first,
+                state,
+                metadata,
+                self.rwkv_state.state_dtype,
+                input_ids,
+                rosa_tokens,
+            )
+            if idx in self.aux_hidden_state_layers:
+                aux_hidden_states[idx] = hidden_states + residual
+            if idx == loop_start - 1:
+                prelude_hidden, prelude_residual = hidden_states, residual
+            elif idx == loop_mid - 1:
+                delta = (hidden_states.float() + residual.float()) - (
+                    prelude_hidden.float() + prelude_residual.float()
+                )
+                hidden_states = prelude_hidden + (delta * self.loop_gate).to(
+                    prelude_hidden.dtype
+                )
+                residual = prelude_residual
+
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    "v_first": v_first,
+                    "prelude_hidden": prelude_hidden,
+                    "prelude_residual": prelude_residual,
+                    **{
+                        f"aux_{idx}": aux_hidden_states.get(idx, hidden_states)
+                        for idx in self.aux_hidden_state_layers
+                    },
+                }
+            )
+        output = _load_flashrwkv2().infer_post_norm_output_forward_varlen(
+            hidden_states,
+            residual,
+            self.norm.weight,
+            self.norm.bias,
+            eps=self.config.layer_norm_epsilon,
+        )
+        if self.aux_hidden_state_layers:
+            return output, [aux_hidden_states[i] for i in self.aux_hidden_state_layers]
+        return output
+
+
+class Rwkv7sForCausalLM(RwkvForCausalLM, SupportsEagle3):
+    model_cls = Rwkv7sModel
+    requires_raw_input_tokens = True
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if any(not 0 <= idx < self.config.num_hidden_layers for idx in layers):
+            raise ValueError("EAGLE-3 auxiliary layer index is out of range")
+        self.model.set_aux_hidden_state_layers(layers)
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        layers = self.config.num_hidden_layers
+        return (layers // 3, 2 * layers // 3, layers - 1)

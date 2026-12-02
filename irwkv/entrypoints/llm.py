@@ -28,6 +28,7 @@ from irwkv.config.model import (
     load_rwkv_sampling_profiles,
     select_rwkv_sampling_profile,
 )
+from irwkv.config.speculative import SpeculativeConfig
 from irwkv.engine.arg_utils import EngineArgs
 from irwkv.entrypoints.chat_utils import (
     ChatCompletionMessageParam,
@@ -141,6 +142,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
             multi-modal processor obtained from `AutoProcessor.from_pretrained`.
             The available overrides depend on the model that is being run.
             For example, for Phi-3-Vision: `{"num_crops": 4}`.
+        speculative_config: Draft-model settings for speculative decoding.
         compilation_config: Either an integer or a dictionary. If it is an
             integer, it is used as the mode of compilation optimization. If it
             is a dictionary, it can specify the full compilation configuration.
@@ -196,6 +198,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
         kv_cache_memory_bytes: int | None = None,
         compilation_config: int | dict[str, Any] | CompilationConfig | None = None,
         logits_processors: list[str | type[LogitsProcessor]] | None = None,
+        speculative_config: SpeculativeConfig | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         """LLM constructor."""
@@ -270,6 +273,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
             )
 
         engine_args = EngineArgs(
+            speculative_config=speculative_config,
             model=model,
             runner=runner,
             convert=convert,
