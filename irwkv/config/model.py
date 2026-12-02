@@ -109,7 +109,7 @@ def load_rwkv_sampling_profiles(
     model_config: "ModelConfig", default_sampling_params: dict[str, Any]
 ) -> dict[str, dict[str, Any]] | None:
     if (
-        model_config.hf_config.model_type != "rwkv"
+        model_config.hf_config.model_type not in ("rwkv", "rwkv7s")
         or model_config.generation_config == "irwkv"
     ):
         return None
@@ -1271,7 +1271,7 @@ class ModelConfig:
             "min_p",
             "max_new_tokens",
         ]
-        if self.hf_config.model_type == "rwkv":
+        if self.hf_config.model_type in ("rwkv", "rwkv7s"):
             available_params.extend(["penalty_decay", "stop_strings"])
         if any(p in config for p in available_params):
             diff_sampling_param = {

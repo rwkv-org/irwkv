@@ -36,23 +36,40 @@ class PenaltiesState(LogitsProcessor):
         self.repetition_penalty.np.fill(1.0)
         self.repetition_penalty.copy_to_uva()
 
-        # Statistics for penalties.
-        self.prompt_bin_mask = torch.zeros(
-            max_num_reqs, cdiv(vocab_size, 32), dtype=torch.int32, device=self.device
+        self.rwkv = (
+            irwkv_config.speculative_config is not None
+            and irwkv_config.model_config.hf_config.model_type in ("rwkv", "rwkv7s")
         )
-        # TODO(woosuk): This tensor is rarely used but can be very large, taking up
-        # GBs of GPU memory. Optimize the memory usage.
-        self.output_bin_counts = torch.zeros(
-            max_num_reqs, vocab_size, dtype=torch.int32, device=self.device
-        )
-
         self._new_penalties_reqs: list[int] = []
+        self.output_bin_counts: torch.Tensor | None = None
+        self.prompt_bin_mask: torch.Tensor | None = None
+        if self.rwkv:
+            self.penalty_decay = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+            self.rwkv_penalties = torch.zeros(
+                max_num_reqs, vocab_size, dtype=torch.float32, device=self.device
+            )
+
+        else:
+            # Statistics for penalties.
+            self.prompt_bin_mask = torch.zeros(
+                max_num_reqs,
+                cdiv(vocab_size, 32),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            # TODO(woosuk): This tensor is rarely used but can be very large, taking up
+            # GBs of GPU memory. Optimize the memory usage.
+            self.output_bin_counts = torch.zeros(
+                max_num_reqs, vocab_size, dtype=torch.int32, device=self.device
+            )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         self.repetition_penalty.np[req_idx] = sampling_params.repetition_penalty
         self.frequency_penalty.np[req_idx] = sampling_params.frequency_penalty
         self.presence_penalty.np[req_idx] = sampling_params.presence_penalty
 
+        if self.rwkv:
+            self.penalty_decay.np[req_idx] = sampling_params.penalty_decay
         do_penalty = use_penalty(sampling_params)
         self.use_penalty[req_idx] = do_penalty
         if do_penalty:
@@ -60,33 +77,92 @@ class PenaltiesState(LogitsProcessor):
         return do_penalty
 
     def apply_staged_writes(self) -> None:
+        self.repetition_penalty.copy_to_uva()
+        self.frequency_penalty.copy_to_uva()
+        self.presence_penalty.copy_to_uva()
+        if self.rwkv:
+            self.penalty_decay.copy_to_uva()
+
         if self._new_penalties_reqs:
             idx_mapping = async_tensor_h2d(
                 self._new_penalties_reqs, dtype=torch.int64, device=self.device
             )
 
-            prefill_lens = self.req_states.prefill_len.np[self._new_penalties_reqs]
-            max_prefill_len = int(prefill_lens.max())
-            bincount(
-                idx_mapping,
-                self.req_states.all_token_ids.gpu,
-                self.req_states.prompt_len.gpu,
-                self.req_states.prefill_len.gpu,
-                self.prompt_bin_mask,
-                self.output_bin_counts,
-                max_prefill_len,
-            )
+            if self.rwkv:
+                self.rwkv_penalties.index_fill_(0, idx_mapping, 0)
+                starts = self.req_states.prompt_len.gpu[idx_mapping]
+                ends = self.req_states.prefill_len.gpu[idx_mapping]
+                self.advance_rwkv(
+                    idx_mapping,
+                    self.req_states.all_token_ids.gpu,
+                    ends - starts,
+                    starts=starts,
+                    rows_are_slots=True,
+                )
+            else:
+                assert (
+                    self.prompt_bin_mask is not None
+                    and self.output_bin_counts is not None
+                )
+                prefill_lens = self.req_states.prefill_len.np[self._new_penalties_reqs]
+                max_prefill_len = int(prefill_lens.max())
+                bincount(
+                    idx_mapping,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prompt_len.gpu,
+                    self.req_states.prefill_len.gpu,
+                    self.prompt_bin_mask,
+                    self.output_bin_counts,
+                    max_prefill_len,
+                )
             self._new_penalties_reqs.clear()
 
-        self.repetition_penalty.copy_to_uva()
-        self.frequency_penalty.copy_to_uva()
-        self.presence_penalty.copy_to_uva()
+    def advance_rwkv(
+        self, idx_mapping, tokens, counts, *, starts=None, rows_are_slots=False
+    ) -> None:
+        if not self.rwkv:
+            return
+        vocab = self.rwkv_penalties.shape[1]
+        _rwkv_advance[(idx_mapping.numel(), triton.cdiv(vocab, 1024))](
+            self.rwkv_penalties,
+            self.penalty_decay.gpu,
+            self.frequency_penalty.gpu,
+            self.presence_penalty.gpu,
+            idx_mapping,
+            tokens,
+            counts,
+            starts,
+            tokens.stride(0),
+            vocab,
+            1024,
+            rows_are_slots,
+            enable_fp_fusion=False,
+        )
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         if not np.any(self.use_penalty[ctx.idx_mapping_np]):
             # No request uses penalties. Skip the kernel launch.
             return logits
 
+        if self.rwkv:
+            vocab = logits.shape[-1]
+            _rwkv_apply[(logits.shape[0], triton.cdiv(vocab, 1024))](
+                logits,
+                self.rwkv_penalties,
+                self.penalty_decay.gpu,
+                self.frequency_penalty.gpu,
+                self.presence_penalty.gpu,
+                ctx.expanded_idx_mapping,
+                ctx.input_ids,
+                ctx.expanded_local_pos,
+                logits.stride(0),
+                vocab,
+                1024,
+                enable_fp_fusion=False,
+            )
+            return logits
+
+        assert self.prompt_bin_mask is not None and self.output_bin_counts is not None
         apply_penalties(
             logits,
             ctx.expanded_idx_mapping,
@@ -301,3 +377,89 @@ def use_penalty(sampling_params: SamplingParams) -> bool:
         or sampling_params.frequency_penalty != 0.0
         or sampling_params.presence_penalty != 0.0
     )
+
+
+@triton.jit
+def _rwkv_penalty_step(penalties, columns, token, decay, frequency, presence):
+    seen = (penalties != 0) | (penalties.to(tl.int32, bitcast=True) < 0)
+    sampled = columns == token
+    increment = frequency + tl.where(seen, 0.0, presence)
+    updated = tl.fma(penalties, decay, tl.where(sampled, increment, 0.0))
+    # Rapid-Sampling uses negative zero to retain presence history at zero decay.
+    bits = updated.to(tl.uint32, bitcast=True)
+    history = tl.where((seen | sampled) & (updated == 0), 0x80000000, 0).to(tl.uint32)
+    return (bits | history).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _rwkv_advance(
+    Penalties,
+    Decays,
+    Frequencies,
+    Presences,
+    Slots,
+    Tokens,
+    Counts,
+    Starts,
+    TokenStride,
+    Vocab,
+    Block: tl.constexpr,
+    RowsAreSlots: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(Slots + row)
+    count = tl.load(Counts + row)
+    if slot < 0 or count == 0:
+        return
+    decay = tl.load(Decays + slot)
+    frequency = tl.load(Frequencies + slot)
+    presence = tl.load(Presences + slot)
+    if frequency == 0 and presence == 0:
+        return
+    cols = tl.program_id(1) * Block + tl.arange(0, Block)
+    ptr = Penalties + slot.to(tl.int64) * Vocab + cols
+    penalties = tl.load(ptr, cols < Vocab, other=0.0)
+    token_row = slot if RowsAreSlots else row
+    start = 0 if Starts is None else tl.load(Starts + row)
+    for i in range(count):
+        token = tl.load(Tokens + token_row.to(tl.int64) * TokenStride + start + i)
+        penalties = _rwkv_penalty_step(
+            penalties, cols, token, decay, frequency, presence
+        )
+    tl.store(ptr, penalties, cols < Vocab)
+
+
+@triton.jit
+def _rwkv_apply(
+    Logits,
+    Penalties,
+    Decays,
+    Frequencies,
+    Presences,
+    Slots,
+    Tokens,
+    LocalPos,
+    LogitStride,
+    Vocab,
+    Block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(Slots + row)
+    frequency = tl.load(Frequencies + slot)
+    presence = tl.load(Presences + slot)
+    if frequency == 0 and presence == 0:
+        return
+    decay = tl.load(Decays + slot)
+    cols = tl.program_id(1) * Block + tl.arange(0, Block)
+    penalties = tl.load(
+        Penalties + slot.to(tl.int64) * Vocab + cols, cols < Vocab, other=0.0
+    )
+    depth = tl.load(LocalPos + row)
+    for i in range(depth):
+        token = tl.load(Tokens + row - depth + i + 1)
+        penalties = _rwkv_penalty_step(
+            penalties, cols, token, decay, frequency, presence
+        )
+    ptr = Logits + row.to(tl.int64) * LogitStride + cols
+    logits = tl.load(ptr, cols < Vocab, other=0.0).to(tl.float32)
+    tl.store(ptr, logits - penalties, cols < Vocab)

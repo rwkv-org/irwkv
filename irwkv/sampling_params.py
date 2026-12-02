@@ -910,7 +910,7 @@ class SamplingParams(
         )
 
     def _validate_rwkv(self, model_config: ModelConfig) -> None:
-        if model_config.hf_config.model_type != "rwkv":
+        if model_config.hf_config.model_type not in ("rwkv", "rwkv7s"):
             if self.penalty_decay != 1.0:
                 raise IRWKVValidationError(
                     "penalty_decay is supported only by RWKV Rapid-Sampling",

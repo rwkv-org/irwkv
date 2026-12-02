@@ -27,6 +27,7 @@ from irwkv.model_executor.model_loader.reload.direct import record_checkpoint_la
 from irwkv.model_executor.model_loader.reload.lifecycle import abort_reload
 from irwkv.model_executor.models.config import RwkvForCausalLMConfig
 from irwkv.model_executor.models.rwkv import (
+    RwkvFeedForward,
     RwkvForCausalLM,
     RwkvModel,
     RwkvStateLayer,
@@ -44,7 +45,6 @@ from irwkv.v1.attention.backends.rwkv_attn import (
 from irwkv.v1.core.kv_cache_manager import KVCacheManager
 from irwkv.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from irwkv.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
-from irwkv.v1.outputs import ModelRunnerOutput
 from irwkv.v1.request import Request
 from irwkv.v1.worker.gpu.model_states.rwkv import (
     RwkvModelState,
@@ -89,8 +89,7 @@ class _FakeStateHandle:
 
 def _fake_flashrwkv2() -> ModuleType:
     module: Any = ModuleType("flashrwkv2")
-    module.__version__ = "0.2.0a6"
-    module.mtp = SimpleNamespace(DraftLoop=object)
+    module.__version__ = "0.2.0a7"
 
     module.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor = _FakeStateHandle
     module.prepare_tmix_wkv7_recurrent_fp16_state_from_tensor = _FakeStateHandle
@@ -273,341 +272,9 @@ def test_bound_wkv_slots_budget_and_materialize_after_copy(heads, state_dtype) -
     assert torch.all(copied_state == (3 * slot_values).unsqueeze(-1))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
-@pytest.mark.parametrize("state_dtype", ["float32", "float16"])
-@pytest.mark.parametrize("graphed", [False, True])
-@torch.inference_mode()
-def test_mtp_wkv_commit_matches_single_token_state(state_dtype, graphed) -> None:
-    device = torch.device("cuda")
-    config = _state_irwkv_config(state_dtype)
-    batch, capacity, width, heads, dim = 12, 16, 5, 64, 64
-    config.model_config.hf_config.mtp_depth = width - 1
-    config.model_config.hf_config.num_attention_heads = heads
-    config.model_config.hf_config.hidden_size = heads * dim
-    config.scheduler_config.max_num_seqs = capacity
-    config.device_config.device = device
-    layer = RwkvStateLayer(config, 1, "rwkv_state")
-    spec = layer.get_kv_cache_spec(config)
-    raw = torch.zeros(
-        (2 * capacity, spec.page_size_bytes), dtype=torch.uint8, device=device
-    )
-    layer.bind_kv_cache(raw)
-    tmix, main, cmix = layer.get_layer_state(0)
-    scratch = layer._spec_scratch_handle
-    slots = torch.arange(batch, device=device, dtype=torch.int32)
-    ref = slots + capacity
-    offsets = torch.arange(batch + 1, device=device, dtype=torch.int32)
-    verify_offsets = offsets * width
-    widths = (slots % width + 1).contiguous()
-    flash = _load_flashrwkv2()
-    recurrent = (
-        flash.infer_tmix_wkv7_recurrent_fp16_forward_varlen
-        if state_dtype == "float16"
-        else flash.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen
-    )
-    bias = torch.zeros(heads * dim, dtype=torch.bfloat16, device=device)
-    generator = torch.Generator(device=device).manual_seed(0)
-    inputs = (
-        torch.randn(
-            (6, batch * width, heads, dim),
-            device=device,
-            dtype=torch.bfloat16,
-            generator=generator,
-        )
-        * 0.1
-    )
-    layer._spec_wkv_cache[0, :, : batch * width].copy_(inputs[1:].flatten(2))
-    layer._spec_norm_tmix[0, : batch * width].copy_(inputs[1].flatten(1))
-    layer._spec_norm_cmix[0, : batch * width].copy_(inputs[2].flatten(1))
-    for state_indices in (slots, ref):
-        recurrent(
-            *inputs[:, ::width].contiguous().unbind(),
-            state=main,
-            cu_seqlens=offsets,
-            state_indices=state_indices,
-            decay_bias=bias,
-            max_seqlen=1,
-        )
-    ticket = flash.prepare_tmix_wkv7_recurrent_metadata(
-        verify_offsets,
-        slots,
-        state_pool_size=2 * capacity,
-        token_capacity=batch * width,
-        sequence_capacity=batch,
-        max_seqlen_capacity=width,
-        num_active_tokens=verify_offsets[-1:],
-        num_active_sequences=offsets[-1:],
-    )
-    scratch.copy_slots_(main, slots, slots, validated_metadata=ticket)
-    recurrent(
-        *inputs.unbind(),
-        state=scratch,
-        cu_seqlens=verify_offsets,
-        state_indices=slots,
-        decay_bias=bias,
-        max_seqlen=width,
-        save=False,
-    )
-    if graphed:
-        layer.capture_spec_commit_graphs([capacity], [bias])
-    layer.commit_spec(slots, widths, [bias])
-    for pos in range(width):
-        rows = torch.arange(batch, device=device)
-        rows = rows[rows % width >= pos]
-        packed = inputs.index_select(1, rows * width + pos)
-        recurrent(
-            *packed.unbind(),
-            state=main,
-            cu_seqlens=offsets[: rows.numel() + 1],
-            state_indices=ref[rows],
-            decay_bias=bias,
-            max_seqlen=1,
-        )
-    layer.materialize_state_slots(torch.cat((slots, ref)))
-    wkv = (
-        raw.flatten()
-        .view(layer.state_dtype)[-2 * capacity * heads * dim**2 :]
-        .view(2 * capacity, heads, dim, dim)
-    )
-    assert torch.equal(wkv[:batch], wkv[capacity : capacity + batch])
-    assert torch.count_nonzero(wkv[batch:capacity]) == 0
-    last = (slots * width + widths - 1).long()
-    assert torch.equal(tmix[:batch], inputs[1, last].flatten(1))
-    assert torch.equal(cmix[:batch], inputs[2, last].flatten(1))
-
-
-@pytest.mark.parametrize(("max_batch", "budget_gib"), [(16, 0.35), (512, 5.2)])
-def test_mtp_7b_workspace_budget(monkeypatch, max_batch, budget_gib) -> None:
-    monkeypatch.setitem(sys.modules, "flashrwkv2", _fake_flashrwkv2())
-    config = _state_irwkv_config()
-    config.model_config.hf_config.mtp_depth = 4
-    config.model_config.hf_config.mtp_max_batch_size = max_batch
-    config.model_config.hf_config.num_attention_heads = 64
-    config.model_config.hf_config.hidden_size = 4096
-    config.scheduler_config.max_num_seqs = 512
-    layer = RwkvStateLayer(config, 32, "rwkv_state")
-    layer.allocate_spec_workspace(torch.device("meta"))
-    workspace_bytes = layer._spec_scratch_handle.memory_layout["total_nbytes"] + sum(
-        tensor.nbytes
-        for tensor in (
-            layer._spec_wkv_cache,
-            layer._spec_norm_tmix,
-            layer._spec_norm_cmix,
-            layer._spec_commit,
-            layer._spec_rows,
-            layer._spec_positions,
-        )
-    )
-    one_logits_plane = min(max_batch * 5, 512) * 65536 * 4
-    assert workspace_bytes + one_logits_plane <= budget_gib * 2**30
-
-
-@pytest.mark.parametrize(
-    "limit", [None, "max_tokens", "budget", "model_len", "align", "replay", "max_batch"]
-)
-def test_mtp_scheduler_only_dispatches_complete_proposals(limit) -> None:
-    from tests.v1.core.utils import create_requests, create_scheduler
-
-    scheduler = create_scheduler(
-        max_num_seqs=2, max_num_batched_tokens=32, max_model_len=32
-    )
-    (request,) = create_requests(num_requests=1, num_tokens=15, max_tokens=16)
-    scheduler.add_request(request)
-    first = scheduler.schedule()
-    scheduler.update_from_output(
-        first,
-        ModelRunnerOutput(
-            [request.request_id],
-            {request.request_id: 0},
-            [[7]],
-            spec_token_ids={request.request_id: [8, 9, 10, 11]},
-        ),
-    )
-    if limit == "max_tokens":
-        request.max_tokens = 3
-    elif limit == "budget":
-        scheduler.max_num_scheduled_tokens = 3
-    elif limit == "model_len":
-        scheduler.max_model_len = 18
-    elif limit == "align":
-        scheduler.need_mamba_block_aligned_split = True
-    elif limit == "replay":
-        request.num_computed_tokens = request.num_tokens - 5
-    elif limit == "max_batch":
-        scheduler.mtp_max_batch_size = 1
-        (extra,) = create_requests(num_requests=1, num_tokens=4, max_tokens=8)
-        extra.request_id = "extra"
-        scheduler.add_request(extra)
-    verify = scheduler.schedule()
-    assert verify.spec_verify_req_ids == (
-        {request.request_id} if limit is None else set()
-    )
-    assert request.spec_verify == (limit is None)
-    assert verify.num_scheduled_tokens[request.request_id] == (
-        5 if limit in (None, "replay") else 1
-    )
-    if limit is None:
-        scheduler.update_from_output(
-            verify,
-            ModelRunnerOutput([request.request_id], {request.request_id: 0}, [[8, 12]]),
-        )
-        assert request.num_computed_tokens == 17
-        assert not request.spec_verify
-        request.spec_token_ids = [1, 2, 3, 4]
-        scheduler.running.remove(request)
-        scheduler._preempt_request(request, 0.0)
-    assert not request.spec_token_ids
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"temperature": 0.5},
-        {"presence_penalty": 0.5},
-        {"frequency_penalty": 0.5},
-        {"repetition_penalty": 1.1},
-        {"min_p": 0.1},
-        {"min_tokens": 1},
-        {"allowed_token_ids": [1, 2]},
-        {"top_k": 2},
-        {"logprobs": 0},
-        {"prompt_logprobs": 0},
-        {"logprob_token_ids": [1]},
-    ],
-)
-def test_mtp_sampling_eligibility(kwargs) -> None:
-    from irwkv.v1.worker.gpu.rwkv_mtp_spec import mtp_eligible
-
-    params = SamplingParams(temperature=0.0)
-    for name, value in kwargs.items():
-        setattr(params, name, value)
-    assert mtp_eligible(params, vocab_size=256) == (not kwargs)
-
-
-def test_mtp_mixed_batch_preserves_ordinary_sampling_rows() -> None:
-    from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-    from irwkv.v1.worker.gpu.rwkv_mtp_spec import RwkvMtpSpeculator
-    from irwkv.v1.worker.gpu.sample.output import SamplerOutput
-
-    device = torch.device("cpu")
-    batch = InputBatch.make_dummy(3, 13, InputBuffers(3, 13, device))
-    batch.spec_verify_rows = np.array([0])
-    batch.query_start_loc.copy_(torch.tensor([0, 5, 6, 13]))
-    batch.logits_indices.copy_(torch.tensor([4, 5, 12]))
-    batch.num_scheduled_tokens = np.array([5, 1, 7], dtype=np.int32)
-    batch.prefill_len_np = np.array([1, 1, 12], dtype=np.int32)
-    batch.num_computed_prefill_tokens_np = np.array([1, 1, 0], dtype=np.int32)
-    batch.input_ids[1:5] = torch.tensor([1, 2, 0, 4])
-    hidden = torch.arange(13)[:, None]
-    committed = []
-    model = SimpleNamespace(
-        config=SimpleNamespace(mtp_depth=4),
-        model=SimpleNamespace(layers=[], start_layer=0, end_layer=0),
-        compute_logits=lambda x: torch.nn.functional.one_hot(x[:, 0] + 1, 16).float(),
-        get_rwkv_state_layer=lambda: SimpleNamespace(
-            commit_spec=lambda slots, prefixes, _: committed.append((slots, prefixes)),
-        ),
-        embed_for_mtp=None,
-    )
-    speculator = RwkvMtpSpeculator(model, 3, capture=False)
-
-    def sample(_, ordinary, grammar):
-        assert ordinary.req_ids == batch.req_ids[1:]
-        assert ordinary.num_scheduled_tokens.tolist() == [1, 7]
-        assert grammar is None
-        sampled = torch.tensor([1, 0], dtype=torch.int32)
-        rejected = torch.zeros_like(sampled)
-        result = SamplerOutput(torch.tensor([[6], [0]]), None, None, sampled, rejected)
-        return result, sampled, rejected
-
-    output, last = speculator.verify(
-        hidden, batch, torch.tensor([7]), sample, None, compute_nans=False
-    )
-    assert [(slots.tolist(), lens.tolist()) for slots, lens in committed] == [
-        ([7], [3])
-    ]
-    assert output.sampled_token_ids[0, :3].tolist() == [1, 2, 3]
-    assert output.sampled_token_ids[1, 0] == 6
-    assert output.num_sampled.tolist() == [3, 1, 0]
-    assert output.num_rejected.tolist() == [2, 0, 0]
-    assert last.tolist() == [2, 5, 12]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_mtp_prepare_sampled_tokens_preserves_multitoken_replay() -> None:
-    from irwkv.v1.worker.gpu.input_batch import prepare_sampled_tokens
-
-    device = torch.device("cuda")
-    input_ids = torch.tensor(
-        [-1] * 5 + list(range(200, 208)), dtype=torch.int32, device=device
-    )
-    all_ids = torch.zeros((3, 32), dtype=torch.int32, device=device)
-    all_ids[2, 6:10] = torch.arange(101, 105, device=device)
-    all_ids[0, 16:24] = torch.arange(200, 208, device=device)
-    logits = prepare_sampled_tokens(
-        input_ids,
-        torch.tensor([2, 0], device=device),
-        torch.tensor([[207], [0], [100]], device=device),
-        torch.tensor([0, 5, 13], dtype=torch.int32, device=device),
-        torch.tensor([10, 24], dtype=torch.int32, device=device),
-        torch.tensor([16, 2, 2], dtype=torch.int32, device=device),
-        all_ids,
-        spec_depth=4,
-        spec_verify_mask=torch.tensor([True, False], device=device),
-    )
-    assert input_ids.tolist() == list(range(100, 105)) + list(range(200, 208))
-    assert logits.tolist() == [4, 12]
-
-
-def test_mtp_dispatch_pads_to_the_next_verify_graph(monkeypatch) -> None:
-    from irwkv.v1.worker.gpu import cudagraph_utils
-    from irwkv.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-
-    monkeypatch.setattr(
-        cudagraph_utils,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
-    monkeypatch.setattr(
-        cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None
-    )
-    config = _config()
-    config.scheduler_config.max_num_seqs = 8
-    config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8, 16, 32]
-    config.compilation_config.max_cudagraph_capture_size = 32
-    manager = cudagraph_utils.CudaGraphManager(
-        config,
-        torch.device("cpu"),
-        CUDAGraphMode.FULL,
-        decode_query_len=1,
-        requires_max_query_len=True,
-        spec_decode_query_len=5,
-        spec_decode_max_reqs=4,
-    )
-    assert [desc.num_reqs for desc in manager._spec_capture_descs] == [1, 2, 4]
-    manager._graphs_captured = True
-    verify, _ = dispatch_cg_and_sync_dp(
-        manager, 3, 15, 5, 1, 0, max_query_len=5, spec_verify=True
-    )
-    assert (verify.cg_mode, verify.num_reqs, verify.num_tokens) == (
-        CUDAGraphMode.FULL,
-        4,
-        20,
-    )
-    replay, _ = dispatch_cg_and_sync_dp(manager, 3, 15, 5, 1, 0, max_query_len=5)
-    assert replay.cg_mode == CUDAGraphMode.FULL
-    assert replay.uniform_token_count is None
-    ordinary = manager.dispatch(3, 3, uniform_token_count=1, max_query_len=1)
-    assert (ordinary.cg_mode, ordinary.num_reqs, ordinary.num_tokens) == (
-        CUDAGraphMode.FULL,
-        4,
-        4,
-    )
-
-
 def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
     builder = object.__new__(RwkvAttentionMetadataBuilder)
+    builder.kv_cache_spec = SimpleNamespace(num_speculative_blocks=0)
     builder._device = torch.device("cpu")
     builder._live_buffers = {}
     builder._live_query_layouts = {}
@@ -626,7 +293,7 @@ def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
     )
-    state_indices = torch.tensor([1, 2], dtype=torch.int32)
+    state_indices = torch.tensor([[1], [2]], dtype=torch.int32)
 
     first = builder._build_live(metadata, state_indices, for_capture=True)
     second = builder._build_live(metadata, state_indices, for_capture=True)
@@ -673,7 +340,7 @@ def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
     )
     other = builder._build_live(
         other_metadata,
-        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([[3]], dtype=torch.int32),
         for_capture=True,
     )
 
@@ -706,7 +373,7 @@ def test_live_metadata_reuses_tensors_per_graph_descriptor() -> None:
     )
     eager = builder._build_live(
         eager_metadata,
-        torch.tensor([4], dtype=torch.int32),
+        torch.tensor([[4]], dtype=torch.int32),
         for_capture=False,
     )
     assert eager.validated_metadata is prepared_ticket
@@ -743,6 +410,17 @@ def test_live_metadata_prepares_and_retains_each_capture_ticket(monkeypatch) -> 
     assert state_layer._live_graph_tickets[0] is warmup_ticket
     assert state_layer._live_graph_tickets[1] is capture_ticket
     assert state_layer._live_graph_tickets[2] is next_capture_ticket
+
+
+@pytest.mark.usefixtures("_single_rank")
+def test_feed_forward_loads_value_weight_for_provider() -> None:
+    config = SimpleNamespace(hidden_size=2, intermediate_size=8, rwkv_lora=None)
+    feed_forward = RwkvFeedForward(config, prefix="model.layers.0.mlp")
+    checkpoint_weight = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    param = feed_forward.value.weight
+    param.weight_loader(param, checkpoint_weight)
+
+    assert torch.equal(param, checkpoint_weight.T.contiguous())
 
 
 @pytest.mark.parametrize("fold_embedding_norm", [True, False])
@@ -826,7 +504,6 @@ def test_tensorized_embedding_norm_state(
     outer = object.__new__(RwkvForCausalLM)
     torch.nn.Module.__init__(outer)
     outer.model = model
-    outer.config = model.config
 
     if saved_folded and enable_prompt_embeds:
         with pytest.raises(ValueError, match="Reserialize"):
@@ -839,7 +516,7 @@ def test_tensorized_embedding_norm_state(
     )
 
 
-def test_align_state_advance_resets_and_copies_by_execution_count() -> None:
+def test_align_state_advance_uses_execution_owned_token_counts() -> None:
     copies: list[tuple[torch.Tensor, torch.Tensor]] = []
     resets: list[torch.Tensor] = []
     state_layer = SimpleNamespace(
@@ -851,21 +528,60 @@ def test_align_state_advance_resets_and_copies_by_execution_count() -> None:
     )
     model_state = object.__new__(RwkvModelState)
     model_state._align_mode = True
-    model_state.mtp_depth = 0
     model_state._block_size = 16
-    model_state._state_block_columns = np.array([-1, 0, 0], dtype=np.int32)
-    model_state._state_num_computed_tokens = np.array([0, 15, 16], dtype=np.int64)
+    model_state._state_block_columns = np.array([0, 0], dtype=np.int32)
+    model_state._state_num_computed_tokens = np.array([15, 16], dtype=np.int64)
     model_state._state_layer = state_layer
     model_state._rwkv_group_id = 0
     model_state.device = torch.device("cpu")
 
     input_batch = SimpleNamespace(
-        num_reqs=3,
-        idx_mapping_np=np.array([0, 1, 2]),
-        num_computed_tokens_np=np.array([0, 31, 32], dtype=np.int32),
-        num_scheduled_tokens=np.array([32, 1, 1], dtype=np.int32),
+        num_reqs=2,
+        idx_mapping_np=np.array([0, 1]),
+        num_computed_tokens_np=np.array([31, 32], dtype=np.int32),
+        num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
     )
-    block_table = torch.tensor([[7, 9], [1, 2], [3, 4]], dtype=torch.int32)
+    block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    model_state.preprocess_state(
+        input_batch,
+        (block_table,),
+        SimpleNamespace(kv_cache_groups=[]),
+        torch.empty(0),
+    )
+
+    assert len(copies) == 1
+    assert not resets
+    assert torch.equal(copies[0][0], torch.tensor([3], dtype=torch.int32))
+    assert torch.equal(copies[0][1], torch.tensor([4], dtype=torch.int32))
+    assert np.array_equal(
+        model_state._state_block_columns, np.array([0, 1], dtype=np.int32)
+    )
+    assert np.array_equal(model_state._state_num_computed_tokens, np.array([16, 17]))
+
+
+def test_align_state_advance_resets_new_request_destination() -> None:
+    resets: list[torch.Tensor] = []
+    state_layer = SimpleNamespace(
+        prefix="model.layers.0.rwkv_state",
+        copy_state_slots=lambda source, destination: None,
+        reset_state_slots=lambda slots: resets.append(slots.clone()),
+    )
+    model_state = object.__new__(RwkvModelState)
+    model_state._align_mode = True
+    model_state._block_size = 16
+    model_state._state_block_columns = np.array([-1], dtype=np.int32)
+    model_state._state_num_computed_tokens = np.array([0], dtype=np.int64)
+    model_state._state_layer = state_layer
+    model_state._rwkv_group_id = 0
+    model_state.device = torch.device("cpu")
+
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([0]),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        num_scheduled_tokens=np.array([32], dtype=np.int32),
+    )
+    block_table = torch.tensor([[7, 9]], dtype=torch.int32)
     model_state.preprocess_state(
         input_batch,
         (block_table,),
@@ -875,28 +591,8 @@ def test_align_state_advance_resets_and_copies_by_execution_count() -> None:
 
     assert len(resets) == 1
     assert torch.equal(resets[0], torch.tensor([9], dtype=torch.int32))
-    assert len(copies) == 1
-    assert torch.equal(copies[0][0], torch.tensor([3], dtype=torch.int32))
-    assert torch.equal(copies[0][1], torch.tensor([4], dtype=torch.int32))
-    assert np.array_equal(model_state._state_block_columns, np.array([1, 0, 1]))
-    assert np.array_equal(
-        model_state._state_num_computed_tokens, np.array([32, 16, 17])
-    )
-
-
-def test_mtp_align_state_uses_the_committed_frontier() -> None:
-    model_state = object.__new__(RwkvModelState)
-    model_state._align_mode = True
-    model_state._state_num_computed_tokens = np.array([16, 15], dtype=np.int64)
-    batch = SimpleNamespace(
-        spec_verify_rows=np.array([1]),
-        idx_mapping_np=np.array([1, 0]),
-        num_scheduled_tokens=np.array([1, 5]),
-    )
-    callback = model_state.align_spec_callback(batch)
-    assert callback is not None
-    callback(np.array([1, 2]))
-    assert model_state._state_num_computed_tokens.tolist() == [13, 15]
+    assert np.array_equal(model_state._state_block_columns, np.array([1]))
+    assert np.array_equal(model_state._state_num_computed_tokens, np.array([32]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
@@ -921,7 +617,6 @@ def test_align_state_transfer_bounds_workspace_with_overlapping_slots() -> None:
     model_state = object.__new__(RwkvModelState)
     model_state.device = device
     model_state._align_mode = True
-    model_state.mtp_depth = 0
     model_state._block_size = 16
     model_state._state_block_columns = np.zeros(slots, dtype=np.int32)
     model_state._state_num_computed_tokens = np.full(slots, 16, dtype=np.int64)
@@ -1024,7 +719,6 @@ def test_align_continuation_resumes_from_latest_committed_state(
 
 def _config() -> SimpleNamespace:
     model_config = SimpleNamespace(
-        model="test-rwkv",
         hf_config=SimpleNamespace(),
         dtype=torch.bfloat16,
         architecture="RwkvForCausalLM",
@@ -1091,60 +785,6 @@ def test_config_uses_bf16_shift_fp16_wkv_and_full_graph_defaults() -> None:
     assert 1024 in irwkv_config.compilation_config.cudagraph_capture_sizes
     assert 5120 in irwkv_config.compilation_config.cudagraph_capture_sizes
     assert 8192 in irwkv_config.compilation_config.cudagraph_capture_sizes
-
-
-def test_config_clamps_mtp_sidecar_depth_and_batch_cap(tmp_path, monkeypatch) -> None:
-    model_config = _config()
-    model_config.model_config.model = str(tmp_path)
-    model_config.model_config.hf_config.hidden_size = 128
-    (tmp_path / "mtp.safetensors").touch()
-    (tmp_path / "mtp_config.json").write_text(
-        json.dumps(
-            {
-                "mtp_type": "lightmlp",
-                "mtp_depth": 4,
-                "mtp_loop": True,
-                "hidden_size": 128,
-                "intermediate_size": 448,
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("IRWKV_RWKV_MTP_DEPTH", raising=False)
-    monkeypatch.delenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", raising=False)
-    RwkvForCausalLMConfig.verify_and_update_config(model_config)
-    assert model_config.model_config.hf_config.mtp_depth == 0
-    assert model_config.model_config.hf_config.mtp_max_batch_size == 0
-    assert model_config.scheduler_config.async_scheduling is None
-
-    monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", "2")
-    RwkvForCausalLMConfig.verify_and_update_config(model_config)
-    assert model_config.model_config.hf_config.mtp_depth == 2
-    assert model_config.model_config.hf_config.mtp_max_batch_size == 16
-    assert model_config.scheduler_config.async_scheduling is False
-    assert model_config.scheduler_config.max_num_seqs == 512
-
-    monkeypatch.setenv("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", "64")
-    RwkvForCausalLMConfig.verify_and_update_config(model_config)
-    assert model_config.model_config.hf_config.mtp_max_batch_size == 64
-
-
-@pytest.mark.parametrize(
-    ("env", "value", "message"),
-    [
-        ("IRWKV_RWKV_MTP_DEPTH", "4", "requires a checkpoint with MTP weights"),
-        ("IRWKV_RWKV_MTP_DEPTH", "-1", "must be nonnegative"),
-        ("IRWKV_RWKV_MTP_MAX_BATCH_SIZE", "0", "must be positive"),
-    ],
-)
-def test_config_rejects_invalid_mtp_overrides(
-    tmp_path, monkeypatch, env, value, message
-):
-    config = _config()
-    config.model_config.model = str(tmp_path)
-    monkeypatch.setenv(env, value)
-    with pytest.raises(ValueError, match=message):
-        RwkvForCausalLMConfig.verify_and_update_config(config)
 
 
 @pytest.mark.parametrize("architecture", ["RwkvForCausalLM", "LlamaForCausalLM"])
@@ -1248,158 +888,6 @@ def _single_rank(monkeypatch, default_irwkv_config):
     )
     monkeypatch.setattr("irwkv.distributed.parallel_state._TP", group)
     monkeypatch.setattr("irwkv.distributed.parallel_state._PP", group)
-
-
-@pytest.mark.usefixtures("_single_rank")
-@pytest.mark.parametrize(
-    "mode", ["native", "tensorized_sidecar", "tensorized_embedded"]
-)
-@torch.inference_mode()
-def test_mtp_loads_with_shared_base_weights(tmp_path, mode) -> None:
-    from flashrwkv2.mtp import DraftLoop
-    from safetensors.torch import save_file
-    from transformers.models.rwkv.modeling_rwkv import RwkvMTP
-
-    config = _tiny_model_irwkv_config(None)
-    hf_config = config.model_config.hf_config
-    hf_config.mtp_depth = 4
-    hf_config.mtp_norm_epsilon = 1e-5
-    pretrained_mtp = RwkvMTP(hf_config.hidden_size, 32, hf_config.mtp_norm_epsilon)
-    model = RwkvForCausalLM(irwkv_config=config)
-    embedding = model.model.embed_tokens.weight
-    checkpoint_embedding = torch.ones_like(embedding)
-    weights = {f"mtp.{name}": t for name, t in pretrained_mtp.state_dict().items()}
-    if mode == "tensorized_sidecar":
-        hf_config.irwkv_mtp_sidecar = str(tmp_path / "mtp.safetensors")
-        save_file(weights, hf_config.irwkv_mtp_sidecar)
-        embedding.copy_(checkpoint_embedding)
-        model.process_weights_after_tensorizer_loading()
-    else:
-        model.load_weights(
-            [("model.embed_tokens.weight", checkpoint_embedding), *weights.items()]
-        )
-        model.process_weights_after_loading()
-        if mode == "tensorized_embedded":
-            serialized = {k: v.clone() for k, v in model.state_dict().items()}
-            config.compilation_config.static_forward_context.clear()
-            model = RwkvForCausalLM(irwkv_config=config)
-            for name, tensor in serialized.items():
-                parent, _, attr = name.rpartition(".")
-                owner = model.get_submodule(parent) if parent else model
-                if attr in owner._parameters:
-                    owner._parameters[attr].copy_(tensor)
-                else:
-                    setattr(owner, attr, tensor)
-            embedding = model.model.embed_tokens.weight
-            model.process_weights_after_tensorizer_loading()
-
-    assert isinstance(model.draft_loop, DraftLoop)
-    assert model.draft_loop.depth == hf_config.mtp_depth
-    assert model.draft_loop.lm_head.data_ptr() == model.lm_head.weight.data_ptr()
-    assert model._mtp_proj_weight.data_ptr() == (
-        model.draft_loop._weights["proj_weight"].data_ptr()
-    )
-    assert model.model.embed_tokens.weight.data_ptr() == embedding.data_ptr()
-    assert torch.equal(
-        model.embed_for_mtp(torch.tensor([1, 2])), checkpoint_embedding[1:3]
-    )
-
-
-@pytest.fixture(scope="module")
-def tiny_rwkv_mtp_checkpoint(tmp_path_factory):
-    from transformers import RwkvConfig
-    from transformers import RwkvForCausalLM as HFRwkvForCausalLM
-
-    directory = tmp_path_factory.mktemp("rwkv-mtp")
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(17)
-        model = HFRwkvForCausalLM(
-            RwkvConfig(
-                vocab_size=256,
-                hidden_size=128,
-                num_hidden_layers=2,
-                context_length=128,
-                mtp_depth=4,
-            )
-        ).to(torch.bfloat16)
-    model.save_pretrained(directory)
-    return str(directory)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
-@pytest.mark.parametrize("mode", ["eager", "full", "align"])
-def test_mtp_llm_matches_single_token_decode(
-    monkeypatch, irwkv_runner, tiny_rwkv_mtp_checkpoint, mode
-) -> None:
-    from irwkv.v1.core.sched.scheduler import Scheduler
-
-    original = Scheduler.update_from_output
-    observations = []
-
-    def observe(self, scheduled, result):
-        verified = scheduled.spec_verify_req_ids
-        if verified:
-            stats = result.cudagraph_stats
-            observations.append((len(verified) < len(result.req_ids), stats))
-        return original(self, scheduled, result)
-
-    monkeypatch.setattr(Scheduler, "update_from_output", observe)
-    monkeypatch.setenv("IRWKV_ENABLE_V1_MULTIPROCESSING", "0")
-    align = mode == "align"
-    prompts = [{"prompt_token_ids": list(range(i + 1, i + 9))} for i in range(3)]
-    longer = {"prompt_token_ids": list(range(1, 42))}
-    greedy = SamplingParams(
-        temperature=0, max_tokens=18, ignore_eos=True, detokenize=False
-    )
-    ordinary = greedy.clone()
-    ordinary.frequency_penalty = 0.25
-    ordinary.logprobs = 2
-    outputs = []
-    logprobs = []
-    for depth in (0, 4):
-        monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", str(depth))
-        with irwkv_runner(
-            tiny_rwkv_mtp_checkpoint,
-            dtype="bfloat16",
-            max_model_len=128,
-            max_num_batched_tokens=32,
-            max_num_seqs=4,
-            gpu_memory_utilization=0.2,
-            kv_cache_memory_bytes=16 * 2**20,
-            skip_tokenizer_init=True,
-            logprobs_mode="processed_logprobs",
-            enable_prefix_caching=align,
-            block_size=16,
-            mamba_cache_mode="align" if align else "none",
-            mamba_ssm_cache_dtype="float32",
-            enforce_eager=mode == "eager",
-            cudagraph_metrics=True,
-            disable_log_stats=False,
-            kernel_config={"enable_jit_warmup": mode != "eager"},
-            compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32]},
-        ) as runner:
-            pure = runner.llm.generate(prompts, greedy, use_tqdm=False)
-            mixed = runner.llm.generate(
-                [*prompts[:2], longer], [greedy, greedy, ordinary], use_tqdm=False
-            )
-            if align:
-                hit = runner.llm.generate([longer], ordinary, use_tqdm=False)[0]
-                assert hit.num_cached_tokens > 0
-                assert hit.outputs[0].token_ids == mixed[-1].outputs[0].token_ids
-            outputs.append(
-                [list(result.outputs[0].token_ids) for result in pure + mixed]
-            )
-            logprobs.append(mixed[-1].outputs[0].logprobs)
-
-    assert all(len(tokens) == greedy.max_tokens for tokens in outputs[0])
-    assert outputs[0] == outputs[1]
-    assert logprobs[0] and logprobs[0] == logprobs[1]
-    assert any(mixed and stats.runtime_mode == "NONE" for mixed, stats in observations)
-    if mode == "full":
-        assert any(
-            not mixed and stats.runtime_mode == "FULL" and stats.num_paddings > 0
-            for mixed, stats in observations
-        )
 
 
 def test_config_accepts_rwkv_lora() -> None:
@@ -1671,7 +1159,6 @@ def test_lora_passes_raw_adapters_to_flashrwkv2(monkeypatch, rwkv_lora) -> None:
         state_indices=torch.tensor([0], dtype=torch.int32),
         max_seqlen=1,
         batch_size=1,
-        spec=None,
     )
     layer.linear_attn.process_weights_after_loading()
     layer.linear_attn(
@@ -1719,24 +1206,21 @@ def test_lora_passes_raw_adapters_to_flashrwkv2(monkeypatch, rwkv_lora) -> None:
     }
 
 
-def test_config_preserves_explicit_runtime_overrides() -> None:
+def test_config_accepts_pipeline_parallel_size_two() -> None:
     irwkv_config = _config()
     irwkv_config.model_config.logprobs_mode = "processed_logprobs"
     irwkv_config.parallel_config.pipeline_parallel_size = 2
-    irwkv_config.scheduler_config.async_scheduling = True
-    irwkv_config.compilation_config.cudagraph_capture_sizes = [1, 32, 96]
     RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
     assert irwkv_config.model_config.logprobs_mode == "processed_logprobs"
     assert irwkv_config.parallel_config.pipeline_parallel_size == 2
-    assert irwkv_config.scheduler_config.async_scheduling
-    assert irwkv_config.compilation_config.max_cudagraph_capture_size is None
-    assert irwkv_config.compilation_config.cudagraph_capture_sizes == [1, 32, 96]
 
-    eager_config = _config()
-    eager_config.model_config.enforce_eager = True
-    RwkvForCausalLMConfig.verify_and_update_config(eager_config)
-    assert eager_config.compilation_config.mode == CompilationMode.NONE
-    assert eager_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+def test_config_uses_eager_cuda_graph_mode_for_diagnostics() -> None:
+    irwkv_config = _config()
+    irwkv_config.model_config.enforce_eager = True
+    RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
+    assert irwkv_config.compilation_config.mode == CompilationMode.NONE
+    assert irwkv_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
 
 
 @pytest.mark.parametrize(
@@ -1829,6 +1313,7 @@ def test_rapid_sampler_preserves_preempted_request_state(device) -> None:
     )
     sampler.req_states.apply_staged_writes = lambda: None
     runner = MagicMock(spec=GPUModelRunner)
+    runner.speculator = None
     runner.req_states = sampler.req_states
     runner.model_state = SimpleNamespace(
         add_request=lambda idx, data: sampler.stage_request(idx, data.req_id),
@@ -2038,14 +1523,18 @@ def test_penalty_decay_preserves_positional_sampling_arguments(factory) -> None:
     assert factory(penalty_decay=0.9).penalty_decay == 0.9
 
 
-@pytest.mark.parametrize("model_type", ["rwkv", "qwen2"])
+@pytest.mark.parametrize("model_type", ["rwkv", "rwkv7s", "qwen2"])
 def test_rwkv_generation_defaults_do_not_leak_to_other_models(model_type) -> None:
     model_config = SimpleNamespace(
         generation_config="irwkv",
         override_generation_config={"stop_strings": ["END"], "penalty_decay": 0.9},
         hf_config=SimpleNamespace(model_type=model_type),
     )
-    expected = {"stop": ["END"], "penalty_decay": 0.9} if model_type == "rwkv" else {}
+    expected = (
+        {"stop": ["END"], "penalty_decay": 0.9}
+        if model_type in ("rwkv", "rwkv7s")
+        else {}
+    )
     assert ModelConfig.get_diff_sampling_param(model_config) == expected
 
 
@@ -2134,7 +1623,7 @@ def _cuda_rapid_sampler(logprobs_mode, params, prefill_lens, model=None):
     req_states = RequestState(2, 8, 2, vocab_size, device)
     sampler = RwkvSampler(
         Sampler(
-            SimpleNamespace(reasoning_config=None),
+            SimpleNamespace(reasoning_config=None, speculative_config=None),
             2,
             vocab_size,
             device,
@@ -2278,6 +1767,13 @@ def test_rapid_sampler_graph_replays_native_min_p_without_logprobs() -> None:
     assert output.logprobs_tensors is None
     assert output.sampled_token_ids[0, 0] != 0
     assert output.sampled_token_ids[1, 0] == 0
+
+
+def test_config_accepts_async_scheduling() -> None:
+    irwkv_config = _config()
+    irwkv_config.scheduler_config.async_scheduling = True
+    RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
+    assert irwkv_config.scheduler_config.async_scheduling
 
 
 @pytest.mark.skipif(
@@ -3158,3 +2654,736 @@ def test_lm_format_enforcer_accepts_a_constrained_choice():
     assert grammar.accept_tokens("request", [2])
     grammar.reset()
     assert not grammar.accept_tokens("request", [3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("num_tokens", [8, 49, 257, 2049])
+@pytest.mark.parametrize("use_fp8", [False, True])
+@torch.inference_mode()
+def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, use_fp8):
+    from transformers.models.rwkv7s.configuration_rwkv7s import Rwkv7sConfig
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
+
+    from irwkv.model_executor.layers.fused_moe import fused_moe
+
+    config = Rwkv7sConfig(
+        hidden_size=64,
+        moe_intermediate_size=48 if num_tokens <= 49 else 128,
+        num_experts=60,
+    )
+    experts = Rwkv7sExperts(config).cuda().bfloat16()
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    for weight in experts.parameters():
+        weight.normal_(std=0.1, generator=generator)
+    hidden = torch.randn(
+        num_tokens, 64, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    weights = torch.rand(num_tokens, 2, device="cuda", generator=generator)
+    routes = (
+        torch.rand(num_tokens, config.num_experts, device="cuda", generator=generator)
+        .topk(2)
+        .indices
+    )
+    if num_tokens > 64:
+        routes[::17, 0] = config.num_experts
+    up, down = experts.up_proj, experts.down_proj
+    kwargs = {}
+    if use_fp8:
+        up_scale = up.float().abs().amax(-1) / 448
+        down_scale = down.float().abs().amax(-1) / 448
+        up = (up.float() / up_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
+        down = (down.float() / down_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
+        experts.up_proj.copy_(up.float() * up_scale.unsqueeze(-1))
+        experts.down_proj.copy_(down.float() * down_scale.unsqueeze(-1))
+        kwargs = dict(use_fp8_w8a8=True, up_scale=up_scale, down_scale=down_scale)
+
+    def run():
+        return fused_moe(hidden, up, down, weights, routes, **kwargs)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = run()
+    for route_shift in (0, 1):
+        routes.copy_(
+            torch.where(
+                routes < config.num_experts,
+                (routes + route_shift) % config.num_experts,
+                routes,
+            )
+        )
+        graph.replay()
+        expected = experts(hidden, routes, weights)
+        if use_fp8:
+            error = actual.float() - expected.float()
+            assert error.norm() / expected.float().norm() < 0.075
+            assert error.abs().max() / expected.float().abs().max() < 0.13
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.012)
+
+
+@pytest.fixture
+def tiny_rwkv7s_checkpoint(tmp_path):
+    from transformers import Rwkv7sConfig, Rwkv7sForCausalLM
+
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        model = Rwkv7sForCausalLM(
+            Rwkv7sConfig(
+                vocab_size=256,
+                hidden_size=64,
+                context_length=128,
+                num_hidden_layers=4,
+                num_experts=4,
+                num_experts_per_tok=2,
+                deep_embed_dim=8,
+                rosa_dim=16,
+                moe_intermediate_size=64,
+                shared_expert_intermediate_size=64,
+                decay_low_rank_dim=8,
+                a_low_rank_dim=8,
+                v_low_rank_dim=8,
+                gate_low_rank_dim=8,
+                eos_token_id=None,
+            )
+        ).bfloat16()
+        with torch.no_grad():
+            model.model.loop_gate.fill_(0.3)
+            for layer in model.model.layers:
+                layer.mlp.experts.down_proj.normal_(std=0.03)
+                layer.mlp.shared_experts.down_proj.weight.normal_(std=0.03)
+                layer.mlp.rosa_proj.weight.normal_(std=0.03)
+                layer.mlp.s2.normal_(std=0.03)
+    model.save_pretrained(tmp_path)
+    return tmp_path
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
+    from transformers import Rwkv7sForCausalLM
+
+    prompts = [[3, 11, 3, 11, 3, 17], [11, 5, 9, 11, 5]]
+    reference = Rwkv7sForCausalLM.from_pretrained(
+        tiny_rwkv7s_checkpoint,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+    ).eval()
+    expected = []
+    with torch.inference_mode():
+        for prompt in prompts:
+            tokens = torch.tensor([prompt], device="cuda")
+            for _ in range(4):
+                new = (
+                    reference(tokens, use_cache=False)
+                    .logits[:, -1]
+                    .argmax(dim=-1, keepdim=True)
+                )
+                tokens = torch.cat((tokens, new), dim=-1)
+            expected.append(tokens[0, -4:].tolist())
+    del reference
+
+    for enforce_eager in (True, False):
+        with irwkv_runner(
+            str(tiny_rwkv7s_checkpoint),
+            skip_tokenizer_init=True,
+            generation_config="irwkv",
+            max_model_len=32,
+            max_num_seqs=4,
+            max_num_batched_tokens=16,
+            kv_cache_memory_bytes=32 * 1024 * 1024,
+            gpu_memory_utilization=0.25,
+            enforce_eager=enforce_eager,
+            enable_prefix_caching=True,
+            mamba_ssm_cache_dtype="float32",
+            compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16]},
+        ) as runner:
+            results = runner.llm.generate(
+                [{"prompt_token_ids": prompt} for prompt in prompts],
+                SamplingParams(
+                    max_tokens=4, temperature=0, ignore_eos=True, detokenize=False
+                ),
+                use_tqdm=False,
+            )
+            assert [list(result.outputs[0].token_ids) for result in results] == expected
+
+
+@pytest.fixture
+def tiny_rwkv7s_draft(tmp_path):
+    from transformers import Eagle3Rwkv7sForCausalLM, Rwkv7sEagle3Config
+
+    draft = Eagle3Rwkv7sForCausalLM(
+        Rwkv7sEagle3Config(
+            vocab_size=256,
+            draft_vocab_size=256,
+            hidden_size=64,
+            target_num_hidden_layers=4,
+            eagle_aux_hidden_state_layer_ids=[0, 2, 3],
+            context_length=128,
+            deep_embed_dim=8,
+            rosa_dim=16,
+            decay_low_rank_dim=8,
+            a_low_rank_dim=8,
+            v_low_rank_dim=8,
+            gate_low_rank_dim=8,
+            eos_token_id=None,
+        )
+    ).bfloat16()
+    directory = tmp_path / "draft"
+    draft.save_draft_pretrained(directory)
+    return directory
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("penalty_decay", [0.0, 0.994])
+def test_rwkv7s_eagle3_llm_matches_greedy(
+    irwkv_runner, tiny_rwkv7s_checkpoint, tiny_rwkv7s_draft, penalty_decay
+):
+    prompts = [
+        [3, 11, 3, 17],
+        [11, 5, 9, 11, 5] * 4,
+        [1, 3, 11] * 7,
+    ]
+    params = SamplingParams(
+        max_tokens=41,
+        temperature=0,
+        ignore_eos=True,
+        detokenize=False,
+        presence_penalty=1,
+        frequency_penalty=0.09,
+        penalty_decay=penalty_decay,
+    )
+    options = dict(
+        skip_tokenizer_init=True,
+        generation_config="irwkv",
+        max_model_len=80,
+        block_size=16,
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        kv_cache_memory_bytes=32 * 1024 * 1024,
+        gpu_memory_utilization=0.25,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        mamba_ssm_cache_dtype="float32",
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16]},
+    )
+
+    def generate(runner, *, expect_cache=False):
+        results = runner.llm.generate(
+            [{"prompt_token_ids": prompt} for prompt in prompts],
+            params,
+            use_tqdm=False,
+        )
+        if expect_cache:
+            assert results[1].num_cached_tokens > 0
+        return [list(result.outputs[0].token_ids) for result in results]
+
+    def continue_generation(runner, expected, *, expect_cache=False):
+        prompt = prompts[1] + expected[1] + [9]
+        continuation = params.clone()
+        continuation.max_tokens = 5
+        result = runner.llm.generate(
+            [{"prompt_token_ids": prompt}],
+            continuation,
+            use_tqdm=False,
+        )[0]
+        if expect_cache:
+            assert result.num_cached_tokens >= 48
+        return list(result.outputs[0].token_ids)
+
+    with irwkv_runner(str(tiny_rwkv7s_checkpoint), **options) as runner:
+        expected = generate(runner)
+        expected_continuation = continue_generation(runner, expected)
+    with irwkv_runner(
+        str(tiny_rwkv7s_checkpoint),
+        speculative_config=dict(
+            model=str(tiny_rwkv7s_draft),
+            method="eagle3",
+            num_speculative_tokens=3,
+        ),
+        **options,
+    ) as runner:
+        engine = runner.llm.llm_engine
+        assert engine.irwkv_config.scheduler_config.async_scheduling
+        assert (
+            engine.irwkv_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+        )
+        assert generate(runner) == expected
+        assert generate(runner, expect_cache=True) == expected
+        assert (
+            continue_generation(runner, expected, expect_cache=True)
+            == expected_continuation
+        )
+        assert engine.reset_prefix_cache()
+        runner.llm.collective_rpc("reload_weights")
+        assert generate(runner) == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_rwkv7s_speculative_dp_config_and_capture_sizes(
+    tiny_rwkv7s_checkpoint, tiny_rwkv7s_draft
+):
+    config = EngineArgs(
+        model=str(tiny_rwkv7s_checkpoint),
+        speculative_config=dict(
+            method="eagle3", model=str(tiny_rwkv7s_draft), num_speculative_tokens=3
+        ),
+        skip_tokenizer_init=True,
+        max_model_len=64,
+        max_num_seqs=512,
+        max_num_batched_tokens=4096,
+        data_parallel_size=4,
+        async_scheduling=True,
+    ).create_engine_config()
+
+    assert config.parallel_config.data_parallel_size == 4
+    assert config.scheduler_config.async_scheduling
+    assert set(range(1024, 2049, 64)).issubset(
+        config.compilation_config.cudagraph_capture_sizes
+    )
+    config.parallel_config.reconfigure_for_independent_dp_rank()
+    assert config.parallel_config.data_parallel_size == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_rwkv7s_eagle3_probabilistic_logprobs(
+    irwkv_runner, tiny_rwkv7s_checkpoint, tiny_rwkv7s_draft
+):
+    from safetensors.torch import load_file, save_file
+
+    # Identical uniform proposal and target distributions accept every draft.
+    for path in (tiny_rwkv7s_checkpoint, tiny_rwkv7s_draft):
+        weights_path = path / "model.safetensors"
+        state = load_file(weights_path)
+        state["lm_head.weight"].zero_()
+        save_file(state, weights_path, metadata={"format": "pt"})
+
+    with irwkv_runner(
+        str(tiny_rwkv7s_checkpoint),
+        speculative_config=dict(
+            method="eagle3",
+            model=str(tiny_rwkv7s_draft),
+            num_speculative_tokens=3,
+            draft_sample_method="probabilistic",
+        ),
+        skip_tokenizer_init=True,
+        generation_config="irwkv",
+        max_model_len=64,
+        block_size=16,
+        enable_prefix_caching=True,
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        kv_cache_memory_bytes=32 * 1024 * 1024,
+        gpu_memory_utilization=0.25,
+        async_scheduling=True,
+        kernel_config={"enable_jit_warmup": True, "enable_flashinfer_autotune": False},
+        disable_log_stats=False,
+        logprobs_mode="raw_logprobs",
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16]},
+    ) as runner:
+        results = runner.llm.generate(
+            [{"prompt_token_ids": [1, 7, 3, 7, 1] * 3}, {"prompt_token_ids": [2, 5]}],
+            SamplingParams(
+                temperature=1.0,
+                top_p=1.0,
+                top_k=-1,
+                seed=4,
+                max_tokens=26,
+                logprobs=1,
+                detokenize=False,
+                ignore_eos=True,
+            ),
+            use_tqdm=False,
+        )
+        for result in results:
+            output = result.outputs[0]
+            assert len(output.token_ids) == len(output.logprobs) == 26
+            for token_id, logprobs in zip(
+                output.token_ids, output.logprobs, strict=True
+            ):
+                assert logprobs[token_id].logprob == pytest.approx(-np.log(256))
+        assert (
+            sum(
+                metric.value
+                for metric in runner.llm.get_metrics()
+                if metric.name == "irwkv:spec_decode_num_accepted_tokens"
+            )
+            > 0
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@torch.inference_mode()
+@pytest.mark.parametrize("own_embedding", [False, True])
+def test_rwkv7s_eagle3_draft_matches_hf_and_rolls_back(
+    _single_rank, tiny_rwkv7s_checkpoint, tiny_rwkv7s_draft, own_embedding
+):
+    from safetensors.torch import load_file
+    from transformers import Eagle3Rwkv7sForCausalLM as HfDraft
+    from transformers import Rwkv7sForCausalLM as HfTarget
+
+    from irwkv.model_executor.models.rwkv7s_eagle3 import Eagle3Rwkv7sForCausalLM
+    from irwkv.utils.torch_utils import set_default_torch_dtype
+
+    device = torch.device("cuda")
+    target = HfTarget.from_pretrained(
+        tiny_rwkv7s_checkpoint, dtype=torch.bfloat16, device_map=device
+    ).eval()
+    reference = HfDraft.from_pretrained(
+        tiny_rwkv7s_draft, dtype=torch.bfloat16, device_map=device
+    ).eval()
+    reference.bind_target_embeddings(target)
+
+    config = _state_irwkv_config()
+    from copy import deepcopy
+
+    config.model_config.hf_config = deepcopy(reference.config)
+    config.model_config.hf_config.draft_vocab_size = 128
+    config.model_config.max_model_len = 32
+    with torch.device(device), set_default_torch_dtype(torch.bfloat16):
+        draft = Eagle3Rwkv7sForCausalLM(irwkv_config=config)
+    weights = load_file(tiny_rwkv7s_draft / "model.safetensors")
+    # Offset maps the draft vocabulary onto a strict subset of the target.
+    weights["d2t"] = torch.arange(1, 129, dtype=torch.int64)
+    weights["t2d"] = torch.arange(256) % 2 == 1
+    weights["lm_head.weight"] = weights["lm_head.weight"][:128].contiguous()
+    if own_embedding:
+        weights.update(
+            {
+                name: tensor
+                for name, tensor in target.state_dict().items()
+                if name
+                in (
+                    "model.embed_tokens.weight",
+                    "model.embedding_norm.weight",
+                    "model.embedding_norm.bias",
+                )
+            }
+        )
+    draft.load_weights(weights.items())
+    draft.process_weights_after_loading()
+    assert draft.has_own_embed_tokens == own_embedding
+    assert draft._own_embedding_norm_folded == own_embedding
+    assert draft.model.layers[0].mlp.down_proj.weight.is_contiguous()
+
+    embedding = torch.nn.Embedding.from_pretrained(
+        _load_flashrwkv2().infer_embedding_ln0_forward_varlen(
+            target.model.embed_tokens.weight,
+            target.model.embedding_norm.weight,
+            target.model.embedding_norm.bias,
+            eps=target.model.embedding_norm.eps,
+        )
+    )
+    folded = torch.nn.Module()
+    folded.embed_tokens = embedding
+    folded.embedding_norm = target.model.embedding_norm
+    folded._embedding_norm_folded = True
+    draft.maybe_share_target_embed(SimpleNamespace(model=folded))
+    draft.initialize_state(device, 32, 3)
+
+    tokens = torch.tensor([1, 7, 1, 7, 2], device=device)
+    features = torch.randn(
+        5,
+        192,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device=device).manual_seed(19),
+    )
+    projected = draft.combine_hidden_states(features)
+    torch.testing.assert_close(
+        projected, reference.model.combine_hidden_states(features)
+    )
+
+    slot = torch.zeros(1, dtype=torch.int32, device=device)
+    positions = torch.arange(tokens.numel(), device=device)
+
+    def step(ids, hidden, *, accepted=None, decode=False):
+        width = ids.numel()
+        meta = RwkvAttentionMetadata(
+            cu_seqlens=torch.tensor([0, width], dtype=torch.int32, device=device),
+            state_indices=slot,
+            batch_size=1,
+            max_seqlen=width,
+            token_capacity=width,
+            sequence_capacity=1,
+            max_seqlen_capacity=width,
+        )
+        return draft(
+            ids,
+            positions[:width],
+            hidden,
+            metadata=meta,
+            seq_accepted_lens=accepted,
+            is_decode=decode,
+        )
+
+    normed, feedback = step(tokens, projected, accepted=slot.new_tensor([3]))
+    expected = reference(tokens[None, :3], projected[None, :3], use_cache=True)
+    torch.testing.assert_close(
+        feedback[:3], expected.feedback_hidden_state[0], rtol=0.025, atol=0.012
+    )
+    torch.testing.assert_close(
+        draft.compute_logits(normed[:3])[:, draft._target_vocab_ids],
+        expected.logits[0, :, :128].float(),
+        rtol=0.025,
+        atol=0.012,
+    )
+    assert torch.equal(
+        draft.get_top_tokens(normed[:3]), draft.compute_logits(normed[:3]).argmax(-1)
+    )
+    assert draft.rosa_state.lengths[0].item() == 3
+
+    draft.on_prefill_end(slot)
+    _, trial = step(tokens[3:4], feedback[2:3], decode=True)
+    _, trial = step(tokens[4:], trial, decode=True)
+    assert draft.rosa_state.lengths[0].item() == 5
+    draft.on_multi_step_decode_end(slot)
+    assert draft.rosa_state.lengths[0].item() == 3
+
+    _, feedback = step(tokens[3:], projected[3:])
+    expected = reference(
+        tokens[None, 3:], projected[None, 3:], cache=expected.cache, use_cache=True
+    )
+    torch.testing.assert_close(
+        feedback, expected.feedback_hidden_state[0], rtol=0.025, atol=0.012
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_rwkv7s_aux_hidden_states_match_hf(_single_rank, tiny_rwkv7s_checkpoint):
+    from transformers import Rwkv7sForCausalLM as HfTarget
+
+    from irwkv.forward_context import set_forward_context
+    from irwkv.model_executor.model_loader import get_model
+
+    device = torch.device("cuda")
+    config = EngineArgs(
+        model=str(tiny_rwkv7s_checkpoint),
+        skip_tokenizer_init=True,
+        max_model_len=32,
+        max_num_seqs=4,
+        enforce_eager=True,
+        mamba_ssm_cache_dtype="float32",
+    ).create_engine_config()
+    model = get_model(irwkv_config=config)
+    layers = (3, 0, 2)
+    model.set_aux_hidden_state_layers(layers)
+    cache = model.get_rwkv_state_layer()
+    spec = cache.get_kv_cache_spec(config)
+    cache.bind_kv_cache(
+        torch.zeros((2, spec.page_size_bytes), dtype=torch.int8, device=device)
+    )
+    assert model.model.loop_gate.dtype == torch.float32
+    for layer in model.model.layers:
+        assert layer.mlp.gate.weight.dtype == torch.float32
+        assert layer.mlp.gate.e_score_correction_bias.dtype == torch.float32
+
+    input_ids = torch.tensor([1, 2, 1, 2, 1, 4], dtype=torch.int64, device=device)
+    size = input_ids.numel()
+    slots = torch.zeros(1, dtype=torch.int32, device=device)
+    metadata = RwkvAttentionMetadata(
+        cu_seqlens=torch.tensor([0, size], dtype=torch.int32, device=device),
+        state_indices=slots,
+        batch_size=1,
+        max_seqlen=size,
+        token_capacity=size,
+        sequence_capacity=1,
+        max_seqlen_capacity=size,
+        rosa_slot_indices=slots,
+    )
+    with set_forward_context(metadata, config, num_tokens=size):
+        hidden, aux = model(input_ids, torch.arange(size, device=device))
+    reference = HfTarget.from_pretrained(
+        tiny_rwkv7s_checkpoint, dtype=torch.bfloat16, device_map=device
+    ).eval()
+    expected = reference(
+        input_ids[None], use_cache=True, aux_hidden_state_layer_ids=layers
+    )
+    torch.testing.assert_close(
+        model.compute_logits(hidden), expected.logits[0], rtol=0.025, atol=0.02
+    )
+    for actual, target in zip(aux, expected.aux_hidden_states, strict=True):
+        torch.testing.assert_close(actual, target[0], rtol=0.025, atol=0.012)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_rwkv7s_rejection_sampler_preserves_target_distribution(probabilistic):
+    from irwkv.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        rejection_sample,
+    )
+
+    device = torch.device("cuda")
+    trials = 8192
+    target = torch.tensor([0.10, 0.55, 0.25, 0.10], device=device)
+    proposal = torch.tensor([0.58, 0.10, 0.12, 0.20], device=device)
+    slots = torch.arange(trials + 1, device=device)
+    boundaries = torch.arange(trials + 2, dtype=torch.int32, device=device) * 2
+    temp = torch.ones(trials + 1, device=device)
+    temp[-1] = 0
+    depth = slots.new_tensor([0, 1], dtype=torch.int32).repeat(trials + 1)
+    seeds = slots * 17027 + 23
+    logits = target.log().repeat(slots.numel() * 2, 1)
+    draft_tokens = (
+        torch.multinomial(
+            proposal,
+            trials + 1,
+            replacement=True,
+            generator=torch.Generator(device=device).manual_seed(37),
+        )
+        if probabilistic
+        else slots.new_ones(slots.shape)
+    )
+    drafts = proposal.log().repeat(trials + 1, 1, 1) if probabilistic else None
+    inputs = slots.new_zeros((trials + 1, 2))
+    inputs[:, 1] = draft_tokens
+    sampled, counts = rejection_sample(
+        logits,
+        drafts,
+        inputs.flatten(),
+        boundaries,
+        depth,
+        slots,
+        slots.repeat_interleave(2),
+        depth,
+        temp,
+        seeds,
+        1,
+    )
+    frequencies = sampled[:-1, 0].bincount(minlength=4).float() / trials
+    torch.testing.assert_close(frequencies, target, atol=0.017, rtol=0)
+    expected_acceptance = (
+        torch.minimum(target, proposal).sum() if probabilistic else target[1]
+    )
+    torch.testing.assert_close(
+        (counts[:-1] == 2).float().mean(), expected_acceptance, atol=0.017, rtol=0
+    )
+    assert sampled[-1, 0].item() == 1
+
+
+def test_rwkv7s_align_schedules_overlapping_verification(tiny_rwkv7s_checkpoint):
+    from tests.v1.core.utils import create_scheduler
+
+    spec = RwkvStateSpec(
+        block_size=16,
+        shapes=((1, 64), (1, 64), (1, 1, 64, 64)),
+        dtypes=(torch.bfloat16, torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+    )
+    scheduler = create_scheduler(
+        model=str(tiny_rwkv7s_checkpoint),
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        max_model_len=112,
+        max_num_batched_tokens=64,
+        kv_cache_spec=spec,
+        skip_tokenizer_init=True,
+    )
+    scheduler.num_spec_tokens = 3
+    request = Request(
+        request_id="overlap",
+        prompt_token_ids=list(range(15)),
+        sampling_params=SamplingParams(max_tokens=80, ignore_eos=True),
+    )
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens[request.request_id] == 15
+    for _ in range(10):
+        assert request.num_in_flight_tokens > 0
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: 4}
+        assert len(output.scheduled_spec_decode_tokens[request.request_id]) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_rwkv7s_zero_decay_preserves_rapid_sampling_presence_history():
+    from irwkv.v1.worker.gpu.sample.penalties import _rwkv_advance
+
+    flash = _load_flashrwkv2()
+    states = flash.setup_sampling_states(0, 1)
+    expected = torch.zeros((1, 256), device="cuda")
+    actual = torch.zeros_like(expected)
+    slot = torch.zeros(1, device="cuda", dtype=torch.int32)
+    count = torch.ones_like(slot)
+    decay = torch.zeros(1, device="cuda")
+    frequency = torch.full_like(decay, 0.09)
+    presence = torch.ones_like(decay)
+
+    for token in (7, 3, 7, 1, 3):
+        logits = torch.zeros_like(expected)
+        logits[0, token] = 8.0
+        sampled = flash.infer_sampling_forward_varlen(
+            logits,
+            expected,
+            states,
+            slot,
+            presence_penalty=presence,
+            frequency_penalty=frequency,
+            penalty_decay=decay,
+            temperature=0.0,
+        )
+        _rwkv_advance[(1, 1)](
+            actual,
+            decay,
+            frequency,
+            presence,
+            slot,
+            sampled.reshape(1, 1),
+            count,
+            None,
+            1,
+            256,
+            256,
+            False,
+            enable_fp_fusion=False,
+        )
+        torch.testing.assert_close(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_worker_sleep_level2_preserves_non_aliased_speculator_weights():
+    from irwkv.v1.worker.gpu_worker import Worker
+
+    device = torch.device("cuda")
+    target = torch.nn.Module()
+    target.embed = torch.nn.Parameter(torch.full((4, 4), 1.0, device=device))
+
+    spec_model = torch.nn.Module()
+    spec_model.embed = target.embed
+    spec_model.own_param = torch.nn.Parameter(torch.full((4, 4), 3.0, device=device))
+    spec_model.register_buffer("d2t", torch.arange(4, device=device))
+
+    resets: list[bool] = []
+    worker = object.__new__(Worker)
+    worker._sleep_saved_speculator_tensors = {}
+    worker.model_runner = SimpleNamespace(
+        model=target,
+        speculator=SimpleNamespace(model=spec_model),
+        reset_recurrent_state=lambda: resets.append(True),
+    )
+
+    own_ptr = spec_model.own_param.data_ptr()
+    d2t_ptr = spec_model.d2t.data_ptr()
+    worker._save_sleep_speculator_tensors(target)
+    assert set(worker._sleep_saved_speculator_tensors) == {
+        "param:own_param",
+        "buffer:d2t",
+    }
+
+    with torch.no_grad():
+        target.embed.fill_(9.0)
+        spec_model.own_param.zero_()
+        spec_model.d2t.zero_()
+
+    worker._restore_sleep_speculator_tensors()
+    assert spec_model.own_param.data_ptr() == own_ptr
+    assert spec_model.d2t.data_ptr() == d2t_ptr
+    assert torch.all(target.embed == 9.0)
+    assert torch.all(spec_model.own_param == 3.0)
+    assert torch.equal(spec_model.d2t, torch.arange(4, device=device))
+    assert resets == [True]

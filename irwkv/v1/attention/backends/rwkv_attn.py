@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from irwkv.config import IrwkvConfig
@@ -17,6 +18,7 @@ from irwkv.v1.attention.backend import (
 from irwkv.v1.attention.backends.registry import MambaAttentionBackendEnum
 from irwkv.v1.attention.backends.utils import mamba_get_block_table_tensor
 from irwkv.v1.kv_cache_interface import KVCacheLayout, KVCacheSpec, MambaSpec
+from irwkv.v1.worker.gpu.buffer_utils import UvaBackedTensor
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class RwkvStateSpec(MambaSpec):
         return all(
             isinstance(spec, RwkvStateSpec)
             and spec.mamba_cache_mode == self.mamba_cache_mode
+            and spec.num_speculative_blocks == self.num_speculative_blocks
             and spec.num_prefill_checkpoint_blocks == self.num_prefill_checkpoint_blocks
             and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
             and spec.tp_replicated == self.tp_replicated
@@ -83,20 +86,15 @@ class RwkvAttentionMetadata:
     num_active_sequences: torch.Tensor | None = None
     validated_metadata: object | None = None
     retain_ticket: bool = False
-    spec: "RwkvSpecMetadata | None" = None
+    rosa_slot_indices: torch.Tensor | None = None
+    rosa_ticket: object | None = None
+    rosa_live_layout: tuple[torch.Tensor, np.ndarray | None] | None = None
+    spec_state_indices: torch.Tensor | None = None
+    prev_accepted_idx: torch.Tensor | None = None
 
     @property
     def is_live(self) -> bool:
         return self.num_active_tokens is not None
-
-
-@dataclass
-class RwkvSpecMetadata:
-    token_indices: torch.Tensor
-    ordinary_rows: torch.Tensor
-    scratch_indices: torch.Tensor | None = None
-    scratch_ticket: object | None = None
-    ordinary_copy: tuple[torch.Tensor, torch.Tensor, object] | None = None
 
 
 class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadata]):
@@ -117,8 +115,15 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
         self._state_layer = irwkv_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
-        self._mtp_enabled = self._state_layer.mtp_depth > 0
         self._device = device
+        if (
+            hasattr(self._state_layer, "rosa_state")
+            or kv_cache_spec.num_speculative_blocks
+        ):
+            capacity = irwkv_config.scheduler_config.max_num_seqs
+            self._request_staging = UvaBackedTensor((capacity, 2), torch.int32)
+            self._dummy_request_slots = np.arange(capacity, dtype=np.int32) + capacity
+
         self._live_buffers: dict[
             tuple[int, int, int],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -126,6 +131,10 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
         self._live_query_layouts: dict[
             tuple[int, int, int], tuple[torch.Tensor, int]
         ] = {}
+        self._spec_buffers: dict[
+            tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._rosa_slots: dict[tuple[int, int, int], torch.Tensor] = {}
         self._captured_descriptors: set[tuple[int, int, int]] = set()
         cudagraph_mode = irwkv_config.compilation_config.cudagraph_mode
         self._use_live_metadata = bool(
@@ -138,7 +147,45 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
             metadata.seq_lens,
             self.kv_cache_spec,
             self.irwkv_config.cache_config.mamba_cache_mode,
-        )[:, 0].contiguous()
+        )
+
+    def _stage_requests(
+        self, metadata: CommonAttentionMetadata, capacity: int
+    ) -> torch.Tensor:
+        staging = self._request_staging.np[:capacity]
+        staging[:, 0] = self._dummy_request_slots[:capacity]
+        staging[:, 1] = 0
+        if metadata.req_idx is not None:
+            req_idx = metadata.req_idx[:capacity]
+            np.copyto(staging[: len(req_idx), 0], req_idx, where=req_idx >= 0)
+        if metadata.is_prefilling is not None:
+            prefilling = metadata.is_prefilling.numpy()[:capacity]
+            staging[: len(prefilling), 1] = prefilling
+        return self._request_staging.copy_to_uva(capacity)
+
+    def _get_spec_slots(
+        self,
+        metadata: CommonAttentionMetadata,
+        state_indices: torch.Tensor,
+        staged: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        width = self.kv_cache_spec.num_speculative_blocks + 1
+        if width == 1:
+            return None, None
+        assert staged is not None
+        rows = state_indices.shape[0]
+        spec_indices = state_indices[:, :width].contiguous().clone()
+        lengths = (
+            metadata.query_start_loc[1 : rows + 1] - metadata.query_start_loc[:rows]
+        )
+        spec_indices[:, 1].masked_fill_((lengths > width) | (staged[:, 1] != 0), -1)
+        accepted = self._state_layer.num_accepted_tokens_gpu
+        slots = staged[:, 0].long()
+        valid = slots < accepted.numel()
+        previous = torch.where(
+            valid, accepted[slots.clamp_max(accepted.numel() - 1)] - 1, 0
+        )
+        return spec_indices, previous
 
     @staticmethod
     def _active_shape(metadata: CommonAttentionMetadata) -> tuple[int, int, int]:
@@ -186,7 +233,7 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
             num_active_tokens,
             num_active_sequences,
         ) = buffers
-        live_state_indices.copy_(state_indices[:sequence_capacity])
+        live_state_indices.copy_(state_indices[:sequence_capacity, 0])
 
         if for_capture:
             cu_seqlens.copy_(metadata.query_start_loc[: sequence_capacity + 1])
@@ -209,6 +256,32 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
             else:
                 _, batch_size = cached_layout
 
+        has_rosa = hasattr(self._state_layer, "rosa_state")
+        staged = (
+            self._stage_requests(metadata, sequence_capacity)
+            if has_rosa or self.kv_cache_spec.num_speculative_blocks
+            else None
+        )
+        rosa_slots = staged[:, 0] if has_rosa and staged is not None else None
+        if rosa_slots is not None:
+            live_slots = self._rosa_slots.get(descriptor)
+            if live_slots is None:
+                rosa_slots = rosa_slots.clone()
+                self._rosa_slots[descriptor] = rosa_slots
+            else:
+                live_slots.copy_(rosa_slots)
+                rosa_slots = live_slots
+
+        spec_indices, previous = self._get_spec_slots(metadata, state_indices, staged)
+        if spec_indices is not None:
+            stable = self._spec_buffers.get(descriptor)
+            if stable is None:
+                self._spec_buffers[descriptor] = spec_indices, previous
+            else:
+                stable[0].copy_(spec_indices)
+                stable[1].copy_(previous)
+                spec_indices, previous = stable
+
         rwkv_metadata = RwkvAttentionMetadata(
             cu_seqlens=cu_seqlens,
             state_indices=live_state_indices,
@@ -220,7 +293,15 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
             num_active_tokens=num_active_tokens,
             num_active_sequences=num_active_sequences,
             retain_ticket=for_capture,
+            rosa_slot_indices=rosa_slots,
+            spec_state_indices=spec_indices,
+            prev_accepted_idx=previous,
         )
+        if has_rosa and not for_capture:
+            rwkv_metadata.rosa_live_layout = (
+                metadata.query_start_loc_cpu[: sequence_capacity + 1],
+                metadata.req_idx,
+            )
         if for_capture:
             self._captured_descriptors.add(descriptor)
             self._state_layer.warmup_live_metadata(rwkv_metadata)
@@ -247,31 +328,35 @@ class RwkvAttentionMetadataBuilder(AttentionMetadataBuilder[RwkvAttentionMetadat
     ) -> RwkvAttentionMetadata:
         del common_prefix_len, fast_build
         state_indices = self._state_indices(common_attn_metadata)
-        descriptor = (
-            common_attn_metadata.num_reqs,
-            common_attn_metadata.num_actual_tokens,
-            common_attn_metadata.max_query_len,
-        )
-        if self._use_live_metadata and (
-            not self._mtp_enabled or descriptor in self._captured_descriptors
-        ):
+        if self._use_live_metadata:
             return self._build_live(
                 common_attn_metadata, state_indices, for_capture=False
             )
 
         num_tokens, batch_size, max_seqlen = self._active_shape(common_attn_metadata)
+        has_rosa = hasattr(self._state_layer, "rosa_state")
+        staged = (
+            self._stage_requests(common_attn_metadata, batch_size)
+            if has_rosa or self.kv_cache_spec.num_speculative_blocks
+            else None
+        )
+        spec_indices, previous = self._get_spec_slots(
+            common_attn_metadata, state_indices, staged
+        )
         metadata = RwkvAttentionMetadata(
             cu_seqlens=common_attn_metadata.query_start_loc,
-            state_indices=state_indices,
+            state_indices=state_indices[:, 0].contiguous(),
             batch_size=batch_size,
             max_seqlen=max_seqlen,
             token_capacity=num_tokens,
             sequence_capacity=batch_size,
             max_seqlen_capacity=max_seqlen,
+            rosa_slot_indices=(
+                staged[:, 0].contiguous() if has_rosa and staged is not None else None
+            ),
+            spec_state_indices=spec_indices,
+            prev_accepted_idx=previous,
         )
-        if self._mtp_enabled:
-            metadata.num_active_tokens = metadata.cu_seqlens[-1:]
-            metadata.num_active_sequences = state_indices.new_full((1,), batch_size)
         metadata.validated_metadata = self._state_layer.prepare_metadata_ticket(
             metadata
         )

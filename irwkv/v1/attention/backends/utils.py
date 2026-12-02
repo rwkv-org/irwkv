@@ -1076,7 +1076,7 @@ def mamba_get_block_table_tensor(
         # Use int32 for arithmetic to avoid dtype promotion overhead,
         # then convert to int64 for gather (which requires Long indices)
         offsets = torch.arange(
-            1,
+            1 + kv_cache_spec.num_speculative_blocks,
             device=block_table.device,
             dtype=torch.int32,
         )

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: I001
 
+from irwkv.config.speculative import SpeculativeConfig
 from irwkv.config.attention import AttentionConfig
 from irwkv.config.cache import CacheConfig
 from irwkv.config.compilation import (
@@ -63,6 +64,7 @@ from irwkv.config.weight_transfer import WeightTransferConfig
 # __all__ should only contain classes and functions.
 # Types and globals should be imported from their respective modules.
 __all__ = [
+    "SpeculativeConfig",
     # From irwkv.config.attention
     "AttentionConfig",
     # From irwkv.config.cache

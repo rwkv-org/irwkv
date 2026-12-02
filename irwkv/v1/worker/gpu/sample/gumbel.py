@@ -209,6 +209,7 @@ def gumbel_block_argmax(
     vocab_size,
     APPLY_TEMPERATURE: tl.constexpr,
     USE_FP64: tl.constexpr,
+    IS_DRAFTING: tl.constexpr = False,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
@@ -217,6 +218,8 @@ def gumbel_block_argmax(
     )
 
     seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
+    if IS_DRAFTING:
+        seed ^= 0x4B7D9A13
     pos = tl.load(pos_ptr + token_idx)
     return gumbel_noised_argmax(
         logits,
@@ -244,9 +247,14 @@ def _gumbel_sample_kernel(
     pos_ptr,
     temp_ptr,
     vocab_size,
+    cache_ptr,
+    cache_stride,
+    cache_slots_ptr,
+    cache_rows,
     BLOCK_SIZE: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
     USE_FP64: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -258,6 +266,14 @@ def _gumbel_sample_kernel(
         other=float("-inf"),
     )
     logits = logits.to(tl.float32)
+
+    if cache_ptr is not None:
+        slot = tl.load(cache_slots_ptr + token_idx)
+        tl.store(
+            cache_ptr + slot.to(tl.int64) * cache_stride + block,
+            logits,
+            mask & (slot >= 0) & (slot < cache_rows),
+        )
 
     value, idx = gumbel_block_argmax(
         logits,
@@ -271,6 +287,7 @@ def _gumbel_sample_kernel(
         vocab_size,
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         USE_FP64=USE_FP64,
+        IS_DRAFTING=IS_DRAFTING,
     )
     token_id = block_idx * BLOCK_SIZE + idx
     tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
@@ -285,7 +302,14 @@ def gumbel_sample(
     pos: torch.Tensor,  # [num_tokens]
     apply_temperature: bool,
     use_fp64: bool = False,
+    *,
+    is_drafting: bool = False,
+    logits_cache: torch.Tensor | None = None,
+    logits_cache_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # Draft callers cache the same post-temperature logits used for sampling.
+    if logits_cache is not None:
+        assert not apply_temperature and logits_cache_slots is not None
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
@@ -307,9 +331,14 @@ def gumbel_sample(
         pos,
         temperature,
         vocab_size,
+        logits_cache,
+        logits_cache.stride(0) if logits_cache is not None else 0,
+        logits_cache_slots,
+        logits_cache.shape[0] if logits_cache is not None else 0,
         BLOCK_SIZE=BLOCK_SIZE,
         APPLY_TEMPERATURE=apply_temperature,
         USE_FP64=use_fp64,
+        IS_DRAFTING=is_drafting,
     )
     # NOTE(woosuk): Use int64 for later indexing.
     max_block_idx = local_max.argmax(dim=-1, keepdim=True)

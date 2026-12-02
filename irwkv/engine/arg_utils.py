@@ -102,6 +102,7 @@ from irwkv.config.parallel import (
     DistributedExecutorBackend,
 )
 from irwkv.config.scheduler import SchedulerPolicy
+from irwkv.config.speculative import SpeculativeConfig
 from irwkv.config.utils import get_field
 from irwkv.config.watermarking import WatermarkConfig
 from irwkv.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -435,6 +436,7 @@ class DeprecatedLogConfigFileAction(argparse.Action):
 class EngineArgs:
     """Arguments for irwkv engine."""
 
+    speculative_config: SpeculativeConfig | dict[str, Any] | None = None
     model: str = ModelConfig.model
     return_sampling_mask: bool = ModelConfig.return_sampling_mask
     model_weights: str = ModelConfig.model_weights
@@ -1621,6 +1623,11 @@ class EngineArgs:
             "--additional-config", **irwkv_kwargs["additional_config"]
         )
         irwkv_group.add_argument(
+            "--speculative-config",
+            type=parse_type(json.loads),
+            help="JSON configuration for RWKV-7S EAGLE-3 speculative decoding.",
+        )
+        irwkv_group.add_argument(
             "--structured-outputs-config", **irwkv_kwargs["structured_outputs_config"]
         )
         irwkv_group.add_argument("--profiler-config", **irwkv_kwargs["profiler_config"])
@@ -2397,8 +2404,12 @@ class EngineArgs:
         if self.kda_decode_backend is not None:
             self.additional_config["kda_decode_backend"] = self.kda_decode_backend
 
+        speculative_config = self.speculative_config
+        if isinstance(speculative_config, dict):
+            speculative_config = SpeculativeConfig(**speculative_config)
         config = IrwkvConfig(
             model_config=model_config,
+            speculative_config=speculative_config,
             lora_config=(
                 LoRAConfig(max_cpu_loras=self.max_cpu_loras)
                 if getattr(model_config.hf_config, "rwkv_lora", None) is not None
@@ -2552,7 +2563,8 @@ class EngineArgs:
         default_chunked_prefill = model_config.is_chunked_prefill_supported
         default_prefix_caching = (
             model_config.is_prefix_caching_supported
-            and model_config.architecture != "RwkvForCausalLM"
+            and model_config.architecture
+            not in ("RwkvForCausalLM", "Rwkv7sForCausalLM")
         )
 
         if self.enable_chunked_prefill is None:

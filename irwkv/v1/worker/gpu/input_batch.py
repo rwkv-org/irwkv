@@ -116,9 +116,7 @@ class InputBatch:
     # existing context and so compute exactly like decodes.
     # None if there are no prefills.
     prefill_runs_as_decode_np: np.ndarray | None = None
-
-    # Batch rows explicitly scheduled for RWKV speculative verification.
-    spec_verify_rows: np.ndarray | None = None
+    num_draft_tokens: int = 0
 
     @classmethod
     def make_dummy(
@@ -381,38 +379,35 @@ def _prepare_sampled_tokens_kernel(
     seq_lens_ptr,
     prefill_len_ptr,
     logits_indices_ptr,
-    all_token_ids_ptr,
-    spec_verify_mask_ptr,
-    all_token_ids_stride,
-    BLOCK_SIZE: tl.constexpr,
+    cu_num_logits_ptr,
+    draft_tokens_ptr,
+    draft_stride,
+    width: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
     query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
-    tl.store(logits_indices_ptr + batch_idx, query_end - 1)
+    if cu_num_logits_ptr is None:
+        start = batch_idx
+        count = 1
+    else:
+        start = tl.load(cu_num_logits_ptr + batch_idx)
+        count = tl.load(cu_num_logits_ptr + batch_idx + 1) - start
+    first = query_end - count
+    row = tl.arange(0, width)
+    tl.store(logits_indices_ptr + start + row, first + row, row < count)
     seq_len = tl.load(seq_lens_ptr + batch_idx)
     prefill_len = tl.load(prefill_len_ptr + req_state_idx)
     if seq_len > prefill_len:
         last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
-        first_token = query_end - 1
-        if spec_verify_mask_ptr is not None and tl.load(
-            spec_verify_mask_ptr + batch_idx
-        ):
-            query_start = tl.load(query_start_loc_ptr + batch_idx)
-            first_token = query_start
-            offsets = 1 + tl.arange(0, BLOCK_SIZE)
-            query_len = query_end - query_start
-            drafts = tl.load(
-                all_token_ids_ptr
-                + req_state_idx * all_token_ids_stride
-                + seq_len
-                - query_len
-                + offsets,
-                mask=offsets < query_len,
+        tl.store(input_ids_ptr + first, last_token_id)
+        if draft_tokens_ptr is not None:
+            draft = tl.load(
+                draft_tokens_ptr + req_state_idx * draft_stride + row - 1,
+                (row > 0) & (row < count),
                 other=0,
             )
-            tl.store(input_ids_ptr + query_start + offsets, drafts, offsets < query_len)
-        tl.store(input_ids_ptr + first_token, last_token_id)
+            tl.store(input_ids_ptr + first + row, draft, (row > 0) & (row < count))
 
 
 def prepare_sampled_tokens(
@@ -422,12 +417,14 @@ def prepare_sampled_tokens(
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,
     prefill_len: torch.Tensor,
-    all_token_ids: torch.Tensor | None = None,
-    spec_depth: int = 0,
-    spec_verify_mask: torch.Tensor | None = None,
+    cu_num_logits: torch.Tensor | None = None,
+    draft_tokens: torch.Tensor | None = None,
+    num_draft_tokens: int = 0,
 ) -> torch.Tensor:
     num_reqs = idx_mapping.shape[0]
-    logits_indices = torch.empty(num_reqs, dtype=torch.int64, device=input_ids.device)
+    logits_indices = torch.empty(
+        num_reqs + num_draft_tokens, dtype=torch.int64, device=input_ids.device
+    )
     _prepare_sampled_tokens_kernel[(num_reqs,)](
         input_ids,
         idx_mapping,
@@ -436,10 +433,12 @@ def prepare_sampled_tokens(
         seq_lens,
         prefill_len,
         logits_indices,
-        all_token_ids,
-        spec_verify_mask,
-        all_token_ids.stride(0) if all_token_ids is not None else 0,
-        BLOCK_SIZE=triton.next_power_of_2(max(spec_depth, 1)),
+        cu_num_logits,
+        draft_tokens,
+        draft_tokens.stride(0) if draft_tokens is not None else 0,
+        triton.next_power_of_2(draft_tokens.shape[1] + 1)
+        if draft_tokens is not None
+        else 1,
     )
     return logits_indices
 

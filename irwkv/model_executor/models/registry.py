@@ -37,6 +37,8 @@ from .interfaces import (
     is_attention_free,
     is_hybrid,
     requires_raw_input_tokens,
+    supports_eagle,
+    supports_eagle3,
     supports_mamba_prefix_caching,
     supports_multimodal,
     supports_multimodal_encoder_tp_data,
@@ -52,7 +54,11 @@ from .interfaces_base import (
 logger = init_logger(__name__)
 
 
-_IRWKV_MODELS = {"RwkvForCausalLM": ("rwkv", "RwkvForCausalLM")}
+_IRWKV_MODELS = {
+    "RwkvForCausalLM": ("rwkv", "RwkvForCausalLM"),
+    "Rwkv7sForCausalLM": ("rwkv7s", "Rwkv7sForCausalLM"),
+    "Eagle3Rwkv7sForCausalLM": ("rwkv7s_eagle3", "Eagle3Rwkv7sForCausalLM"),
+}
 
 # This variable is used as the args for subprocess.run(). We
 # can modify  this variable to alter the args if needed. e.g.
@@ -75,6 +81,8 @@ class _ModelInfo:
     is_attention_free: bool
     is_hybrid: bool
     has_noops: bool
+    supports_eagle: bool
+    supports_eagle3: bool
     supports_mamba_prefix_caching: bool
     supports_transcription: bool
     supports_transcription_only: bool
@@ -99,6 +107,8 @@ class _ModelInfo:
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
+            supports_eagle=supports_eagle(model),
+            supports_eagle3=supports_eagle3(model),
             supports_mamba_prefix_caching=supports_mamba_prefix_caching(model),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(
@@ -336,7 +346,7 @@ class _ModelRegistry:
             msg = f"`model_arch` should be a string, not a {type(model_arch)}"
             raise TypeError(msg)
 
-        if model_arch != "RwkvForCausalLM":
+        if model_arch not in _IRWKV_MODELS:
             raise ValueError(f"Unsupported model architecture: {model_arch}")
 
         if model_arch in self.models:
