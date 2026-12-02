@@ -130,8 +130,10 @@ impl DefaultChatOutputProcessor {
             request.decode_options.skip_special_tokens = false;
         }
 
-        let tool_strict_level = if tool_name == Some(crate::parser::tool::names::RWKV)
-            && matches!(request.tool_choice(), ChatToolChoice::Auto)
+        let tool_strict_level = if matches!(
+            tool_name,
+            Some(crate::parser::tool::names::RWKV | crate::parser::tool::names::RWKV7S)
+        ) && matches!(request.tool_choice(), ChatToolChoice::Auto)
             && !request.parallel_tool_calls()
             && request.sampling_params.structured_outputs.is_none()
         {
@@ -425,6 +427,52 @@ mod tests {
                     .collect();
                 assert_eq!(stop_values, vec!["✿", "\nUser:", "\n### User"]);
             }
+        }
+    }
+
+    #[test]
+    fn rwkv7s_auto_grammar_uses_chatml_trigger_and_turn_stop() {
+        for parallel in [false, true] {
+            let tools = vec![ChatTool {
+                name: "lookup".to_string(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                strict: parallel.then_some(true),
+                defer_loading: None,
+            }];
+            let mut request = ChatRequest {
+                tool_context: ResolvedToolContext::new(
+                    &[],
+                    tools,
+                    Some(ChatToolChoice::Auto),
+                    parallel,
+                )
+                .unwrap(),
+                ..ChatRequest::for_test()
+            };
+            let mut processor = DefaultChatOutputProcessor::new(
+                &mut request,
+                "rwkv-rs/rwkv7s",
+                tokenizer(),
+                &ParserSelection::Auto,
+                &ParserSelection::None,
+                ToolStrictLevel::Auto,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            let built = processor.build_output_grammar().unwrap().unwrap();
+            let tag =
+                serde_json::to_value(xgrammar_structural_tag::StructuralTag::new(built.format))
+                    .unwrap();
+            let elements = tag["format"]["elements"].as_array().unwrap();
+            assert_eq!(elements[0]["triggers"], serde_json::json!(["<tool_call>"]));
+            assert_eq!(elements[0]["stop_after_first"], !parallel);
+            assert_eq!(
+                elements[0]["tags"][0]["begin"],
+                "<tool_call>\n{\"name\": \"lookup\", \"arguments\": "
+            );
+            assert_eq!(elements[0]["tags"][0]["end"], "}\n</tool_call>");
+            assert_eq!(elements[1]["content"]["value"], "<|im_end|>");
         }
     }
 

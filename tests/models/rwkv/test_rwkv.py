@@ -89,7 +89,7 @@ class _FakeStateHandle:
 
 def _fake_flashrwkv2() -> ModuleType:
     module: Any = ModuleType("flashrwkv2")
-    module.__version__ = "0.2.0a5"
+    module.__version__ = "0.2.0a6"
     module.mtp = SimpleNamespace(DraftLoop=object)
 
     module.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor = _FakeStateHandle
@@ -100,7 +100,7 @@ def _fake_flashrwkv2() -> ModuleType:
         "infer_embedding_ln0_forward_varlen",
         "infer_head_linear_all_forward_varlen",
         "infer_post_norm_output_forward_varlen",
-        "infer_sampling_six_parameter_forward_varlen",
+        "infer_sampling_forward_varlen",
         "infer_tmix_postnorm_tokenshift_forward_varlen",
         "infer_tmix_readout_forward_varlen",
         "infer_tmix_wkv7_recurrent_fp16_forward_varlen",
@@ -1355,6 +1355,7 @@ def test_mtp_llm_matches_single_token_decode(
     ordinary.frequency_penalty = 0.25
     ordinary.logprobs = 2
     outputs = []
+    logprobs = []
     for depth in (0, 4):
         monkeypatch.setenv("IRWKV_RWKV_MTP_DEPTH", str(depth))
         with irwkv_runner(
@@ -1366,6 +1367,7 @@ def test_mtp_llm_matches_single_token_decode(
             gpu_memory_utilization=0.2,
             kv_cache_memory_bytes=16 * 2**20,
             skip_tokenizer_init=True,
+            logprobs_mode="processed_logprobs",
             enable_prefix_caching=align,
             block_size=16,
             mamba_cache_mode="align" if align else "none",
@@ -1387,9 +1389,11 @@ def test_mtp_llm_matches_single_token_decode(
             outputs.append(
                 [list(result.outputs[0].token_ids) for result in pure + mixed]
             )
+            logprobs.append(mixed[-1].outputs[0].logprobs)
 
     assert all(len(tokens) == greedy.max_tokens for tokens in outputs[0])
     assert outputs[0] == outputs[1]
+    assert logprobs[0] and logprobs[0] == logprobs[1]
     assert any(mixed and stats.runtime_mode == "NONE" for mixed, stats in observations)
     if mode == "full":
         assert any(
@@ -1717,10 +1721,12 @@ def test_lora_passes_raw_adapters_to_flashrwkv2(monkeypatch, rwkv_lora) -> None:
 
 def test_config_preserves_explicit_runtime_overrides() -> None:
     irwkv_config = _config()
+    irwkv_config.model_config.logprobs_mode = "processed_logprobs"
     irwkv_config.parallel_config.pipeline_parallel_size = 2
     irwkv_config.scheduler_config.async_scheduling = True
     irwkv_config.compilation_config.cudagraph_capture_sizes = [1, 32, 96]
     RwkvForCausalLMConfig.verify_and_update_config(irwkv_config)
+    assert irwkv_config.model_config.logprobs_mode == "processed_logprobs"
     assert irwkv_config.parallel_config.pipeline_parallel_size == 2
     assert irwkv_config.scheduler_config.async_scheduling
     assert irwkv_config.compilation_config.max_cudagraph_capture_size is None
@@ -1738,7 +1744,7 @@ def test_config_preserves_explicit_runtime_overrides() -> None:
     [
         ("parallel_config", "tensor_parallel_size", 2, "tensor parallelism"),
         ("hf_config", "head_dtype", "model", "float32 lm_head output"),
-        ("model_config", "logprobs_mode", "processed_logprobs", "raw logprobs"),
+        ("model_config", "logprobs_mode", "processed_logits", "processed_logits"),
         ("model_config", "return_sampling_mask", True, "sampling masks"),
         ("model_config", "enable_trace_replay", True, "trace replay"),
     ],
@@ -1904,6 +1910,7 @@ def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
     graph.temperature = torch.empty(4)
     graph.top_k = torch.empty(4, dtype=torch.int32)
     graph.top_p = torch.empty(4)
+    graph.min_p = torch.empty(4)
     graph.num_active = torch.empty(1, dtype=torch.int32)
     graph.logits = torch.zeros(4, 8)
     graph.sampled = torch.tensor([10, 11, 12, -1], dtype=torch.int32)
@@ -1933,7 +1940,7 @@ def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
     sampler._frequency_penalty = SimpleNamespace(gpu=torch.arange(4).float() + 4)
     sampler._penalty_decay = SimpleNamespace(gpu=torch.arange(4).float() + 8)
     sampler.sampling_states = SimpleNamespace(
-        min_p=SimpleNamespace(np=np.zeros(4)),
+        min_p=SimpleNamespace(gpu=torch.tensor([0.0, 0.1, 0.2, 0.3])),
         temperature=SimpleNamespace(gpu=torch.arange(4).float() + 12),
         top_k=SimpleNamespace(gpu=torch.arange(4, dtype=torch.int32) + 16),
         top_p=SimpleNamespace(gpu=torch.arange(4).float() + 20),
@@ -1974,6 +1981,7 @@ def test_rapid_sampler_graph_compacts_completed_prefills(monkeypatch) -> None:
     assert torch.equal(graph.slot_indices[:3], torch.tensor([2, 3, 0]))
     assert torch.equal(graph.presence_penalty[:3], torch.tensor([2.0, 3.0, 0.0]))
     assert torch.equal(graph.top_k[:3], torch.tensor([18, 19, 16]))
+    assert torch.equal(graph.min_p[:3], torch.tensor([0.2, 0.3, 0.0]))
 
 
 def _grammar_worker(calls: list[Any]) -> Any:
@@ -2048,8 +2056,11 @@ def test_rapid_sampler_rejects_loaded_custom_processors() -> None:
 
 
 @pytest.mark.parametrize("mixed_prefill", [False, True])
-def test_rapid_sampler_min_p_preserves_raw_logits(mixed_prefill) -> None:
+def test_rapid_sampler_forwards_controls_and_preserves_raw_logits(
+    mixed_prefill,
+) -> None:
     sampler = object.__new__(RwkvSampler)
+    sampler.logprobs_mode = "raw_logprobs"
     slots = np.array([1, 0])
     for name, dtype in (("_active_rows", np.int64), ("_active_slots", np.int32)):
         buffer = np.empty(2, dtype=dtype)
@@ -2062,24 +2073,21 @@ def test_rapid_sampler_min_p_preserves_raw_logits(mixed_prefill) -> None:
             ),
         )
     values = SimpleNamespace(gpu=torch.ones(2))
-    min_p = torch.tensor([0.0, 1.0])
     sampler._presence_penalty = sampler._frequency_penalty = values
     sampler._penalty_decay = values
     sampler.sampling_states = SimpleNamespace(
         temperature=values,
         top_k=values,
         top_p=values,
-        min_p=SimpleNamespace(np=min_p.numpy(), gpu=min_p),
+        min_p=SimpleNamespace(gpu=torch.tensor([0.0, 1.0])),
     )
-    sampler.needs_logits_processing = np.ones(2, dtype=bool)
+    sampler.needs_logits_processing = np.full(2, mixed_prefill, dtype=bool)
     sampler._logit_bias_state = SimpleNamespace(
         apply=lambda logits, ctx: logits.add_(torch.tensor([0.0, 0.125, 0.0, 0.0]))
     )
     sampler._bad_words_state = SimpleNamespace(apply=lambda logits, ctx: logits)
     sampler.thinking_budget_state = SimpleNamespace(apply=lambda logits, ctx: None)
-    sampler._rapid_penalties = torch.tensor(
-        [[0.0, 0.0, 0.0, 0.0], [1.5, 0.0, 1.0, 0.0]]
-    )
+    sampler._rapid_penalties = torch.zeros(2, 4)
     sampler._rapid_sampling_states = torch.zeros(2, 2)
     sampler._input_batch = SimpleNamespace(
         num_reqs=2,
@@ -2087,17 +2095,18 @@ def test_rapid_sampler_min_p_preserves_raw_logits(mixed_prefill) -> None:
         num_scheduled_tokens=np.ones(2),
         prefill_len_np=np.array([1, 2 if mixed_prefill else 1]),
     )
-    logits = torch.tensor(
-        [[1.0, -0.25, torch.nan, -torch.inf], [2.0, 4.0, 1.0, -torch.inf]]
-    )
+    logits = torch.tensor([[1.0, -0.25, 0.5, -torch.inf], [2.0, 4.0, 1.0, -torch.inf]])
     raw = logits.clone()
-    expected = torch.tensor(
-        [[-torch.inf, -0.125, -torch.inf, -torch.inf], [2.0, 4.125, 1.0, -torch.inf]]
-    )
 
     def sample(active_logits, *args, **kwargs):
-        torch.testing.assert_close(active_logits, expected[: 1 if mixed_prefill else 2])
-        return active_logits.argmax(dim=-1)
+        if mixed_prefill:
+            expected = torch.tensor([[1.0, -0.125, 0.5, -torch.inf]])
+            torch.testing.assert_close(active_logits, expected)
+        else:
+            assert active_logits is logits
+        assert kwargs["min_p"].tolist() == ([1.0] if mixed_prefill else [1.0, 0.0])
+        assert kwargs["return_processed_logprobs"] is False
+        return torch.ones(len(active_logits), dtype=torch.int32)
 
     sampler._sample = sample
     sampled, returned = sampler.sample(
@@ -2112,8 +2121,163 @@ def test_rapid_sampler_min_p_preserves_raw_logits(mixed_prefill) -> None:
         return_logprobs=True,
     )
     assert torch.equal(sampled, torch.tensor([1, 0 if mixed_prefill else 1]))
-    torch.testing.assert_close(logits, raw, equal_nan=True)
-    torch.testing.assert_close(returned, raw, equal_nan=True)
+    torch.testing.assert_close(logits, raw)
+    assert returned is logits
+
+
+def _cuda_rapid_sampler(logprobs_mode, params, prefill_lens, model=None):
+    from irwkv.v1.worker.gpu.sample.sampler import Sampler
+    from irwkv.v1.worker.gpu.states import RequestState
+
+    device = torch.device("cuda")
+    vocab_size = 256
+    req_states = RequestState(2, 8, 2, vocab_size, device)
+    sampler = RwkvSampler(
+        Sampler(
+            SimpleNamespace(reasoning_config=None),
+            2,
+            vocab_size,
+            device,
+            req_states,
+            logprobs_mode=logprobs_mode,
+        ),
+        model,
+        capture_graphs=model is not None,
+    )
+    slots_np = np.array([1, 0])
+    slots = torch.as_tensor(slots_np, device=device)
+    offsets = torch.arange(3, dtype=torch.int32, device=device)
+    for slot, sampling_params, length in zip(
+        slots_np, params, prefill_lens, strict=True
+    ):
+        req_states.prefill_len.np[slot] = length
+        sampler.add_request(slot, sampling_params)
+        sampler.stage_request(slot, str(slot))
+    req_states.prefill_len.copy_to_uva()
+    sampler.apply_staged_writes()
+
+    return sampler, SimpleNamespace(
+        num_reqs=2,
+        idx_mapping_np=slots_np,
+        idx_mapping=slots,
+        expanded_idx_mapping=slots,
+        expanded_local_pos=torch.zeros_like(slots),
+        logits_indices=torch.arange(2, device=device),
+        positions=torch.zeros_like(slots),
+        input_ids=torch.zeros_like(slots),
+        cu_num_logits=offsets,
+        cu_num_logits_np=np.arange(3, dtype=np.int32),
+        seq_lens=torch.ones(2, dtype=torch.int32, device=device),
+        seq_lens_cpu_upper_bound=torch.ones(2),
+        num_computed_prefill_tokens_np=np.zeros(2),
+        num_scheduled_tokens=np.ones(2),
+        prefill_len_np=np.array(prefill_lens),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
+@pytest.mark.parametrize(
+    ("mode", "prefill_lens"),
+    [
+        ("processed_logprobs", (1, 1)),
+        ("processed_logprobs", (1, 2)),
+        ("processed_logprobs", (2, 2)),
+        ("raw_logprobs", (1, 1)),
+        ("raw_logits", (1, 1)),
+    ],
+)
+def test_rapid_sampler_reports_requested_scores(mode, prefill_lens) -> None:
+    stochastic = SamplingParams(
+        temperature=0.5,
+        top_k=3,
+        top_p=0.7,
+        min_p=0.2,
+        seed=13,
+        presence_penalty=0.4,
+        frequency_penalty=0.3,
+        penalty_decay=0.8,
+        logprobs=2,
+    )
+    greedy = SamplingParams(
+        temperature=0,
+        min_p=1,
+        frequency_penalty=0.7,
+        logprob_token_ids=[2, 1, 0, 4],
+    )
+    sampler, batch = _cuda_rapid_sampler(mode, (stochastic, greedy), prefill_lens)
+    penalties = sampler._rapid_penalties
+    penalties[1, 0] = 0.5
+    penalties[0, 2] = 2.0
+    logits = torch.full_like(penalties, -torch.inf)
+    logits[0, :4] = (
+        torch.tensor([8.0, 4.0, 2.0, 1.0], device=logits.device).log() * 0.5
+        + penalties[1, :4]
+    )
+    logits[1, :3] = torch.tensor([1.0, 3.0, 4.0], device=logits.device)
+    raw_logits = logits.clone()
+    if mode == "processed_logprobs":
+        expected = torch.full_like(logits, -torch.inf)
+        # Min-p leaves weights [8, 4, 2]. Nucleus sampling retains 70% of
+        # their mass, including only 1.8 of token 1's weight of 4.
+        expected[0, :2] = torch.tensor([8 / 9.8, 1.8 / 9.8], device=logits.device).log()
+        expected[1] = (raw_logits[1] - penalties[0]).log_softmax(dim=-1)
+    elif mode == "raw_logprobs":
+        expected = raw_logits.log_softmax(dim=-1)
+    else:
+        expected = raw_logits
+
+    output = sampler(logits, batch)
+    torch.testing.assert_close(logits, raw_logits)
+    assert output.num_sampled.tolist() == [length == 1 for length in prefill_lens]
+    scores = output.logprobs_tensors
+    assert scores is not None
+    for row, length in enumerate(prefill_lens):
+        if length > 1:
+            assert torch.isneginf(scores.logprobs[row]).all()
+            continue
+        selected = output.sampled_token_ids[row, 0].item()
+        assert selected in (0, 1) if row == 0 else selected == 1
+        token_ids = [selected, 0, 1, 0, 0] if row == 0 else [selected, 2, 1, 0, 4]
+        assert scores.logprob_token_ids[row].tolist() == token_ids
+        count = 3 if row == 0 else 5
+        torch.testing.assert_close(
+            scores.logprobs[row, :count],
+            expected[row, token_ids[:count]],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        assert torch.isneginf(scores.logprobs[row, count:]).all()
+        assert (
+            scores.selected_token_ranks[row]
+            == (expected[row] >= expected[row, selected]).sum()
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FlashRWKV2 CUDA")
+def test_rapid_sampler_graph_replays_native_min_p_without_logprobs() -> None:
+    model = SimpleNamespace(
+        lm_head=SimpleNamespace(weight=torch.empty(256, 256)),
+        compute_logits=lambda hidden: hidden.float(),
+    )
+    params = SamplingParams(min_p=1.0, seed=13)
+    sampler, batch = _cuda_rapid_sampler(
+        "processed_logprobs", (params, params), (1, 1), model=model
+    )
+    logits = torch.zeros(2, 256, dtype=torch.bfloat16, device="cuda")
+    logits[:, 0] = 1.0
+
+    output = sampler.sample_hidden_states(logits, batch, None)
+    assert output is not None
+    assert output.logprobs_tensors is None
+    assert output.sampled_token_ids[:, 0].tolist() == [0, 0]
+
+    sampler.add_request(1, SamplingParams(min_p=0.0, seed=13))
+    sampler.apply_staged_writes()
+    output = sampler.sample_hidden_states(logits, batch, None)
+    assert output is not None
+    assert output.logprobs_tensors is None
+    assert output.sampled_token_ids[0, 0] != 0
+    assert output.sampled_token_ids[1, 0] == 0
 
 
 @pytest.mark.skipif(

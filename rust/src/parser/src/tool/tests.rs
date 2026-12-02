@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use super::{
-    Result, RwkvToolParser, Tool, ToolCallDelta, ToolParser, ToolParserEvent, ToolParserOutput,
+    Result, Rwkv7sToolParser, RwkvToolParser, Tool, ToolCallDelta, ToolParser, ToolParserEvent,
+    ToolParserOutput,
 };
 use crate::tool::ToolParserTestExt as _;
 
@@ -201,6 +202,103 @@ fn rwkv_visible_grammar_auto_single_call_preserves_native_turn_stops() {
           tag `**Tool Call:**\n\`\`\`json\n{"name": "get_weather", "arguments": ` json(any) `}\n\`\`\``
     "#]]
     .assert_eq(&outline(&parallel));
+}
+
+#[test]
+fn rwkv7s_parser_accepts_chatml_calls_across_chunk_boundaries() {
+    use super::test_utils::{collect_stream, split_by_chars, test_tools};
+
+    let input = concat!(
+        "查詢天氣。\n\n",
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": ",
+        "\"{\\\"city\\\": \\\"臺北\\\"}\"}\n</tool_call>\n",
+        "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"x\": 1}}\n</tool_call>",
+        "<|im_end|>"
+    );
+    let mut parser = Rwkv7sToolParser::create(&test_tools()).unwrap();
+    let expected = parser.parse_complete(input).unwrap();
+    for chunk_size in [1, 7, input.chars().count()] {
+        let output = collect_stream(parser.as_mut(), &split_by_chars(input, chunk_size));
+        assert_eq!(output, expected);
+    }
+    assert_eq!(expected.normal_text(), "查詢天氣。\n\n");
+    assert_eq!(expected.calls().len(), 2);
+    assert_eq!(expected.calls()[0].name.as_deref(), Some("get_weather"));
+    assert_eq!(expected.calls()[0].arguments, "{\"city\":\"臺北\"}");
+    assert_eq!(expected.calls()[1].tool_index, 1);
+    assert_eq!(expected.calls()[1].name.as_deref(), Some("add"));
+}
+
+#[test]
+fn rwkv7s_parser_recovers_invalid_or_unclosed_calls() {
+    use super::test_utils::{collect_stream, split_by_chars, test_tools};
+
+    let valid = "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"x\": 1}}\n</tool_call>";
+    let mut parser = Rwkv7sToolParser::create(&test_tools()).unwrap();
+    for invalid in [
+        format!("<tool_call>invalid JSON</tool_call>\n{valid}"),
+        format!("<tool_call>{{\"name\": \"unknown\", \"arguments\": {{}}}}</tool_call>\n{valid}"),
+        valid[..valid.len() - 2].to_string(),
+        "<tool_cal".to_string(),
+    ] {
+        let output = collect_stream(parser.as_mut(), &split_by_chars(&invalid, 1));
+        assert_eq!(output.normal_text(), invalid);
+        assert!(output.calls().is_empty());
+
+        let mixed = format!("{valid}\n{invalid}");
+        let output = collect_stream(parser.as_mut(), &split_by_chars(&mixed, 1));
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].arguments, "{\"x\":1}");
+    }
+}
+
+#[test]
+fn rwkv7s_visible_grammar_matches_chatml_envelopes_and_turn_stop() {
+    use expect_test::expect;
+    use xgrammar_structural_tag::ToolChoice;
+
+    use super::test_utils::test_tools;
+    use crate::output_grammar::test_utils::outline;
+    use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
+
+    let tools = &test_tools()[..2];
+    let parser = Rwkv7sToolParser::create(tools).unwrap();
+    let build = |choice, parallel| {
+        outline(
+            &parser
+                .build_visible_format(&OutputGrammarContext {
+                    tools,
+                    tool_choice: &choice,
+                    tool_strict_level: ToolStrictLevel::Function,
+                    parallel_tool_calls: parallel,
+                })
+                .unwrap()
+                .unwrap(),
+        )
+    };
+
+    expect![[r#"
+        sequence
+          triggered_tags [`<tool_call>`]
+            tag `<tool_call>\n{"name": "get_weather", "arguments": ` json(any) `}\n</tool_call>`
+            tag `<tool_call>\n{"name": "add", "arguments": ` json(any) `}\n</tool_call>`
+          optional `<|im_end|>`
+    "#]]
+    .assert_eq(&build(ToolChoice::auto(), true));
+    let single = build(ToolChoice::auto(), false);
+    assert!(single.contains("triggered_tags [`<tool_call>`] stop_after_first"));
+    let required = build(ToolChoice::required(), true);
+    assert!(required.contains("tags_with_separator `\\n` at_least_one\n"));
+    assert!(required.contains(r#""name": "add""#));
+    expect![[r#"
+        sequence
+          text excluding [`<tool_call>`, `<|im_end|>`]
+          tags_with_separator `\n` at_least_one stop_after_first
+            tag `<tool_call>\n{"name": "get_weather", "arguments": ` json(any) `}\n</tool_call>`
+          optional `<|im_end|>`
+    "#]]
+    .assert_eq(&build(ToolChoice::function("get_weather"), true));
 }
 
 struct DefaultParser;

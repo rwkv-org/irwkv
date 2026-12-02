@@ -19,6 +19,7 @@ pub use xgrammar_structural_tag::builders::StructuralTagBuilder;
 use xgrammar_structural_tag::format::Format;
 
 use crate::output_grammar::{self, OutputGrammarContext};
+use crate::utils::partial_prefix_len;
 
 /// One function-style tool made available to the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,23 +219,31 @@ pub trait ToolParser: Send {
     fn reset(&mut self) -> String;
 }
 
-const RWKV_TOOL_MARKER: &str = "**Tool Call:**";
-const RWKV_JSON_FENCE_START: &str = "```json";
-const RWKV_JSON_FENCE_END: &str = "```";
-const RWKV_TURN_STOPS: &[&str] = &["✿", "\nUser:", "\n### User"];
-
-fn partial_tag_overlap(text: &str, tag: &str) -> usize {
-    (1..tag.len().min(text.len() + 1))
-        .rev()
-        .find(|&n| {
-            text.is_char_boundary(text.len() - n) && tag.starts_with(&text[text.len() - n..])
-        })
-        .unwrap_or(0)
+struct RwkvToolFormat {
+    marker: &'static str,
+    fence: Option<&'static str>,
+    close: &'static str,
+    turn_stops: &'static [&'static str],
+    auto_parallel_turn_stop: bool,
 }
 
-struct RwkvStructuralTagBuilder;
+static RWKV_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
+    marker: "**Tool Call:**",
+    fence: Some("```json"),
+    close: "```",
+    turn_stops: &["✿", "\nUser:", "\n### User"],
+    auto_parallel_turn_stop: false,
+};
 
-impl StructuralTagBuilder for RwkvStructuralTagBuilder {
+static RWKV7S_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
+    marker: "<tool_call>",
+    fence: None,
+    close: "</tool_call>",
+    turn_stops: &["<|im_end|>"],
+    auto_parallel_turn_stop: true,
+};
+
+impl StructuralTagBuilder for RwkvToolFormat {
     fn build(
         &self,
         ctx: xgrammar_structural_tag::builders::StructuralTagContext<'_>,
@@ -248,35 +257,43 @@ impl StructuralTagBuilder for RwkvStructuralTagBuilder {
             .function_tools
             .iter()
             .map(|tool| {
+                let mut begin = format!("{}\n", self.marker);
+                if let Some(fence) = self.fence {
+                    begin.push_str(fence);
+                    begin.push('\n');
+                }
+                let name = serde_json::Value::from(tool.function.name.as_str());
+                begin.push_str(&format!("{{\"name\": {name}, \"arguments\": "));
                 TagFormat::new(
-                    format!(
-                        "{RWKV_TOOL_MARKER}\n```json\n{{\"name\": \"{}\", \"arguments\": ",
-                        tool.function.name
-                    ),
+                    begin,
                     Format::JsonSchema(JsonSchemaFormat::new(function_parameters(&tool.function))),
-                    "}\n```",
+                    format!("}}\n{}", self.close),
                 )
             })
             .collect::<Vec<_>>();
         let optional_turn_stop = || {
-            Format::optional(Format::or(
-                RWKV_TURN_STOPS.iter().copied().map(Format::const_string).collect(),
-            ))
+            let stop = match self.turn_stops {
+                [stop] => Format::const_string(*stop),
+                stops => Format::or(stops.iter().copied().map(Format::const_string).collect()),
+            };
+            Format::optional(stop)
         };
         let format = match ctx.tool_choice {
             BuilderToolChoice::Auto if tags.is_empty() => Format::any_text(),
-            BuilderToolChoice::Auto if !ctx.options.parallel_tool_calls => Format::sequence(vec![
-                Format::TriggeredTags(
-                    TriggeredTagsFormat::new(&[RWKV_TOOL_MARKER], tags).with_stop_after_first(true),
-                ),
-                optional_turn_stop(),
-            ]),
             BuilderToolChoice::Auto => {
-                Format::TriggeredTags(TriggeredTagsFormat::new(&[RWKV_TOOL_MARKER], tags))
+                let single = !ctx.options.parallel_tool_calls;
+                let calls = Format::TriggeredTags(
+                    TriggeredTagsFormat::new(&[self.marker], tags).with_stop_after_first(single),
+                );
+                if single || self.auto_parallel_turn_stop {
+                    Format::sequence(vec![calls, optional_turn_stop()])
+                } else {
+                    calls
+                }
             }
             choice => {
-                let mut excluded = vec![RWKV_TOOL_MARKER];
-                excluded.extend_from_slice(RWKV_TURN_STOPS);
+                let mut excluded = vec![self.marker];
+                excluded.extend_from_slice(self.turn_stops);
                 Format::sequence(vec![
                     Format::any_text_excluding(&excluded),
                     Format::tags_with_separator(
@@ -293,10 +310,14 @@ impl StructuralTagBuilder for RwkvStructuralTagBuilder {
     }
 }
 
-static RWKV_STRUCTURAL_TAG_BUILDER: RwkvStructuralTagBuilder = RwkvStructuralTagBuilder;
-
 /// Parse RWKV's fenced JSON tool calls.
-pub struct RwkvToolParser {
+pub type RwkvToolParser = RwkvJsonToolParser<false>;
+
+/// Parse RWKV-7S's ChatML tool calls.
+pub type Rwkv7sToolParser = RwkvJsonToolParser<true>;
+
+/// Shared incremental JSON tool parser for the RWKV chat templates.
+pub struct RwkvJsonToolParser<const CHATML: bool> {
     buffer: String,
     tool_prefix: Option<String>,
     payload: String,
@@ -306,7 +327,13 @@ pub struct RwkvToolParser {
     blocked: bool,
 }
 
-impl RwkvToolParser {
+impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
+    const FORMAT: &'static RwkvToolFormat = if CHATML {
+        &RWKV7S_TOOL_FORMAT
+    } else {
+        &RWKV_TOOL_FORMAT
+    };
+
     fn parse_payload(&self, payload: &str) -> Option<(String, Value)> {
         let value = serde_json::from_str::<Value>(payload).ok()?;
         let name = value.get("name").and_then(Value::as_str)?;
@@ -352,7 +379,7 @@ impl RwkvToolParser {
     }
 }
 
-impl ToolParser for RwkvToolParser {
+impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
     fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
             buffer: String::new(),
@@ -366,7 +393,7 @@ impl ToolParser for RwkvToolParser {
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(&RWKV_STRUCTURAL_TAG_BUILDER)
+        Some(Self::FORMAT)
     }
 
     fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
@@ -380,12 +407,17 @@ impl ToolParser for RwkvToolParser {
             return Ok(());
         }
 
+        let RwkvToolFormat {
+            marker,
+            fence,
+            close,
+            ..
+        } = *Self::FORMAT;
         self.buffer.push_str(chunk);
         while !self.buffer.is_empty() {
             if self.tool_prefix.is_none() {
-                let Some(marker) = self.buffer.find(RWKV_TOOL_MARKER) else {
-                    let end =
-                        self.buffer.len() - partial_tag_overlap(&self.buffer, RWKV_TOOL_MARKER);
+                let Some(marker_start) = self.buffer.find(marker) else {
+                    let end = self.buffer.len() - partial_prefix_len(&self.buffer, marker);
                     if end > 0 {
                         if !self.saw_marker {
                             output.push_text(&self.buffer[..end]);
@@ -394,34 +426,34 @@ impl ToolParser for RwkvToolParser {
                     }
                     break;
                 };
-                if marker > 0 {
+                if marker_start > 0 {
                     if !self.saw_marker {
-                        output.push_text(&self.buffer[..marker]);
+                        output.push_text(&self.buffer[..marker_start]);
                     }
-                    self.buffer.drain(..marker);
+                    self.buffer.drain(..marker_start);
                 }
                 self.saw_marker = true;
-                let rest = &self.buffer[RWKV_TOOL_MARKER.len()..];
-                let stripped = rest.trim_start();
-                if stripped.is_empty() {
-                    break;
-                }
-                if !stripped.starts_with(RWKV_JSON_FENCE_START) {
-                    if RWKV_JSON_FENCE_START.starts_with(stripped) {
+                let mut payload_start = marker.len();
+                if let Some(fence) = fence {
+                    let stripped = self.buffer[payload_start..].trim_start();
+                    if stripped.is_empty() {
                         break;
                     }
-                    self.block_further_tool_calls(output);
-                    break;
+                    if !stripped.starts_with(fence) {
+                        if fence.starts_with(stripped) {
+                            break;
+                        }
+                        self.block_further_tool_calls(output);
+                        break;
+                    }
+                    payload_start = self.buffer.len() - stripped.len() + fence.len();
                 }
-                let payload_start =
-                    self.buffer.len() - stripped.len() + RWKV_JSON_FENCE_START.len();
                 self.tool_prefix = Some(self.buffer[..payload_start].to_string());
                 self.buffer.drain(..payload_start);
             }
 
-            let Some(fence_end) = self.buffer.find(RWKV_JSON_FENCE_END) else {
-                let payload_end =
-                    self.buffer.len() - partial_tag_overlap(&self.buffer, RWKV_JSON_FENCE_END);
+            let Some(call_end) = self.buffer.find(close) else {
+                let payload_end = self.buffer.len() - partial_prefix_len(&self.buffer, close);
                 if payload_end > 0 {
                     self.payload.push_str(&self.buffer[..payload_end]);
                     self.buffer.drain(..payload_end);
@@ -430,9 +462,9 @@ impl ToolParser for RwkvToolParser {
             };
 
             let raw_payload: Cow<'_, str> = if self.payload.is_empty() {
-                Cow::Borrowed(&self.buffer[..fence_end])
+                Cow::Borrowed(&self.buffer[..call_end])
             } else {
-                Cow::Owned(format!("{}{}", self.payload, &self.buffer[..fence_end]))
+                Cow::Owned(format!("{}{}", self.payload, &self.buffer[..call_end]))
             };
             let Some((name, arguments)) = self.parse_payload(raw_payload.trim()) else {
                 self.block_further_tool_calls(output);
@@ -446,7 +478,7 @@ impl ToolParser for RwkvToolParser {
             self.tool_index += 1;
             self.tool_prefix = None;
             self.payload.clear();
-            self.buffer.drain(..fence_end + RWKV_JSON_FENCE_END.len());
+            self.buffer.drain(..call_end + close.len());
         }
         Ok(())
     }

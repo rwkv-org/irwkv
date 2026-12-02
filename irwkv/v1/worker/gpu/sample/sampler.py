@@ -40,6 +40,8 @@ from irwkv.v1.worker.gpu.states import RequestState
 
 
 class Sampler:
+    _processed_logprobs_are_normalized = False
+
     def __init__(
         self,
         irwkv_config: IrwkvConfig,
@@ -181,6 +183,10 @@ class Sampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                already_normalized=(
+                    self._processed_logprobs_are_normalized
+                    and self.logprobs_mode == "processed_logprobs"
+                ),
             )
         else:
             logprobs_tensors = None

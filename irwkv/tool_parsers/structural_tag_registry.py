@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import json
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeAlias
 
@@ -74,7 +75,7 @@ XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
         "deepseek_v4_1",
     }
 )
-IRWKV_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset({"rwkv"})
+IRWKV_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset({"rwkv", "rwkv7s"})
 SUPPORTED_STRUCTURAL_TAG_MODELS = (
     XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS | IRWKV_BUILTIN_STRUCTURAL_TAG_MODELS
 )
@@ -340,32 +341,60 @@ def get_function_parameters(function) -> dict[str, Any] | bool:
     return function.parameters if function.parameters is not None else True
 
 
-_RWKV_TOOL_CALL_TRIGGER = "**Tool Call:**"
-_RWKV_TURN_STOPS = ("✿", "\nUser:", "\n### User")
-
-
-def _rwkv_tool_tags(tools: list[FunctionToolParam]) -> list[TagFormat]:
-    return [
+def _get_rwkv_structural_tag(
+    tools: list[FunctionToolParam],
+    tool_choice: SimplifiedToolChoice,
+    *,
+    marker: str,
+    fence: str,
+    end: str,
+    turn_stops: tuple[str, ...],
+) -> StructuralTag:
+    tags = [
         TagFormat(
             begin=(
-                f'{_RWKV_TOOL_CALL_TRIGGER}\n```json\n{{"name": "'
-                f'{tool.function.name}", "arguments": '
+                f'{marker}\n{fence}{{"name": {json.dumps(tool.function.name)}, '
+                '"arguments": '
             ),
             content=JSONSchemaFormat(
                 json_schema=get_function_parameters(tool.function)
             ),
-            end="}\n```",
+            end=end,
         )
         for tool in tools
     ]
-
-
-def _rwkv_optional_turn_stop() -> OptionalFormat:
-    return OptionalFormat(
-        content=OrFormat(
-            elements=[ConstStringFormat(value=stop) for stop in _RWKV_TURN_STOPS]
-        )
+    stops = [ConstStringFormat(value=stop) for stop in turn_stops]
+    optional_turn_stop = OptionalFormat(
+        content=stops[0] if len(stops) == 1 else OrFormat(elements=stops)
     )
+    if tool_choice == "auto":
+        output = (
+            SequenceFormat(
+                elements=[
+                    TriggeredTagsFormat(
+                        triggers=[marker],
+                        tags=tags,
+                    ),
+                    optional_turn_stop,
+                ]
+            )
+            if tags
+            else AnyTextFormat()
+        )
+    else:
+        output = SequenceFormat(
+            elements=[
+                AnyTextFormat(excludes=[marker, *turn_stops]),
+                TagsWithSeparatorFormat(
+                    tags=tags,
+                    separator="\n",
+                    at_least_one=True,
+                    stop_after_first=tool_choice == "forced",
+                ),
+                optional_turn_stop,
+            ]
+        )
+    return StructuralTag(format=output)
 
 
 @register_irwkv_structural_tag("rwkv")
@@ -377,33 +406,30 @@ def get_rwkv_structural_tag(
     token_suffix: str = "",
 ) -> StructuralTag:
     del builtin_tools, reasoning, token_suffix
+    return _get_rwkv_structural_tag(
+        tools,
+        tool_choice,
+        marker="**Tool Call:**",
+        fence="```json\n",
+        end="}\n```",
+        turn_stops=("✿", "\nUser:", "\n### User"),
+    )
 
-    tags = _rwkv_tool_tags(tools)
-    if tool_choice == "auto":
-        output = (
-            SequenceFormat(
-                elements=[
-                    TriggeredTagsFormat(
-                        triggers=[_RWKV_TOOL_CALL_TRIGGER],
-                        tags=tags,
-                    ),
-                    _rwkv_optional_turn_stop(),
-                ]
-            )
-            if tags
-            else AnyTextFormat()
-        )
-    else:
-        output = SequenceFormat(
-            elements=[
-                AnyTextFormat(excludes=[_RWKV_TOOL_CALL_TRIGGER, *_RWKV_TURN_STOPS]),
-                TagsWithSeparatorFormat(
-                    tags=tags,
-                    separator="\n",
-                    at_least_one=True,
-                    stop_after_first=tool_choice == "forced",
-                ),
-                _rwkv_optional_turn_stop(),
-            ]
-        )
-    return StructuralTag(format=output)
+
+@register_irwkv_structural_tag("rwkv7s")
+def get_rwkv7s_structural_tag(
+    tools: list[FunctionToolParam],
+    builtin_tools: list[BuiltinToolParam],
+    tool_choice: SimplifiedToolChoice,
+    reasoning: bool,
+    token_suffix: str = "",
+) -> StructuralTag:
+    del builtin_tools, reasoning, token_suffix
+    return _get_rwkv_structural_tag(
+        tools,
+        tool_choice,
+        marker="<tool_call>",
+        fence="",
+        end="}\n</tool_call>",
+        turn_stops=("<|im_end|>",),
+    )

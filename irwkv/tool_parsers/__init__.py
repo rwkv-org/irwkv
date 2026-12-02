@@ -11,6 +11,7 @@ __all__ = ["ToolParser", "ToolParserManager"]
 
 _TOOL_PARSERS_TO_REGISTER = {
     "rwkv": ("rwkv_tool_parser", "RwkvToolParser"),
+    "rwkv7s": ("rwkv_tool_parser", "Rwkv7sToolParser"),
 }
 
 

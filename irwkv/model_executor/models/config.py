@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from irwkv import envs
-from irwkv.config.model import PROCESSED_LOGPROBS_MODES
 from irwkv.logger import init_logger
 
 if TYPE_CHECKING:
@@ -191,8 +190,8 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
             raise ValueError("RWKV does not support decode context parallelism")
         if parallel_config.prefill_context_parallel_size != 1:
             raise ValueError("RWKV does not support prefill context parallelism")
-        if model_config.logprobs_mode in PROCESSED_LOGPROBS_MODES:
-            raise ValueError("RWKV Rapid-Sampling supports only raw logprobs")
+        if model_config.logprobs_mode == "processed_logits":
+            raise ValueError("RWKV Rapid-Sampling does not support processed_logits")
         if model_config.return_sampling_mask:
             raise ValueError("RWKV Rapid-Sampling does not return sampling masks")
         if model_config.enable_trace_replay:

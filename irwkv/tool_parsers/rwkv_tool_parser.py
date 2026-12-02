@@ -25,10 +25,6 @@ from irwkv.tokenizers import TokenizerLike
 from irwkv.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from irwkv.tool_parsers.utils import partial_tag_overlap
 
-_TOOL_CALL_MARKER = "**Tool Call:**"
-_JSON_FENCE_START = "```json"
-_JSON_FENCE_END = "```"
-
 
 @dataclass(frozen=True)
 class _ToolCallMatch:
@@ -40,6 +36,9 @@ class RwkvToolParser(ToolParser):
     structural_tag_model = "rwkv"
     supports_required_and_named = False
     engine_based_streaming = True
+    _tool_call_marker = "**Tool Call:**"
+    _json_fence_start: str | None = "```json"
+    _tool_call_end = "```"
 
     def __init__(
         self,
@@ -47,21 +46,19 @@ class RwkvToolParser(ToolParser):
         tools: list[Tool] | None = None,
     ) -> None:
         super().__init__(tokenizer, tools)
+        self._allowed_tool_names = frozenset(
+            name
+            for tool in self.tools
+            if isinstance(
+                name := getattr(getattr(tool, "function", tool), "name", None), str
+            )
+        )
         self._buffer = ""
         self._tool_prefix: str | None = None
         self._payload_parts: list[str] = []
         self._saw_tool_marker = False
         self._tool_parsing_blocked = False
         self._finished = False
-
-    def _allowed_tool_names(self) -> set[str]:
-        names: set[str] = set()
-        for tool in self.tools:
-            function = getattr(tool, "function", tool)
-            name = getattr(function, "name", None)
-            if isinstance(name, str):
-                names.add(name)
-        return names
 
     @staticmethod
     def _named_tool(request: ChatCompletionRequest) -> str | None:
@@ -94,8 +91,7 @@ class RwkvToolParser(ToolParser):
             return None
 
         name = parsed["name"]
-        allowed_names = self._allowed_tool_names()
-        if allowed_names and name not in allowed_names:
+        if self._allowed_tool_names and name not in self._allowed_tool_names:
             return None
         named_tool = self._named_tool(request)
         if named_tool is not None and name != named_tool:
@@ -109,17 +105,18 @@ class RwkvToolParser(ToolParser):
     ) -> list[_ToolCallMatch]:
         matches: list[_ToolCallMatch] = []
         cursor = 0
-        while (marker_start := text.find(_TOOL_CALL_MARKER, cursor)) != -1:
-            marker_end = marker_start + len(_TOOL_CALL_MARKER)
-            fence_start = text.find(_JSON_FENCE_START, marker_end)
-            if fence_start == -1 or text[marker_end:fence_start].strip():
-                return matches
-            payload_start = fence_start + len(_JSON_FENCE_START)
-            fence_end = text.find(_JSON_FENCE_END, payload_start)
-            if fence_end == -1:
+        while (marker_start := text.find(self._tool_call_marker, cursor)) != -1:
+            payload_start = marker_start + len(self._tool_call_marker)
+            if fence := self._json_fence_start:
+                fence_start = text.find(fence, payload_start)
+                if fence_start == -1 or text[payload_start:fence_start].strip():
+                    return matches
+                payload_start = fence_start + len(fence)
+            call_end = text.find(self._tool_call_end, payload_start)
+            if call_end == -1:
                 return matches
             payload = self._parse_payload(
-                text[payload_start:fence_end].strip(),
+                text[payload_start:call_end].strip(),
                 request,
             )
             if payload is None:
@@ -127,7 +124,7 @@ class RwkvToolParser(ToolParser):
             matches.append(_ToolCallMatch(marker_start, payload))
             if request.parallel_tool_calls is False:
                 return matches
-            cursor = fence_end + len(_JSON_FENCE_END)
+            cursor = call_end + len(self._tool_call_end)
         return matches
 
     def extract_tool_calls(
@@ -213,11 +210,11 @@ class RwkvToolParser(ToolParser):
 
         while self._buffer:
             if self._tool_prefix is None:
-                marker_start = self._buffer.find(_TOOL_CALL_MARKER)
+                marker_start = self._buffer.find(self._tool_call_marker)
                 if marker_start == -1:
                     sendable_end = len(self._buffer) - partial_tag_overlap(
                         self._buffer,
-                        _TOOL_CALL_MARKER,
+                        self._tool_call_marker,
                     )
                     if sendable_end > 0:
                         if not self._saw_tool_marker:
@@ -231,26 +228,25 @@ class RwkvToolParser(ToolParser):
                     self._buffer = self._buffer[marker_start:]
 
                 self._saw_tool_marker = True
-                rest = self._buffer[len(_TOOL_CALL_MARKER) :]
-                stripped = rest.lstrip()
-                if not stripped:
-                    break
-                if not stripped.startswith(_JSON_FENCE_START):
-                    if _JSON_FENCE_START.startswith(stripped):
+                payload_start = len(self._tool_call_marker)
+                if fence := self._json_fence_start:
+                    stripped = self._buffer[payload_start:].lstrip()
+                    if not stripped:
                         break
-                    self._block_further_tool_calls(content_parts)
-                    break
+                    if not stripped.startswith(fence):
+                        if fence.startswith(stripped):
+                            break
+                        self._block_further_tool_calls(content_parts)
+                        break
+                    payload_start = len(self._buffer) - len(stripped) + len(fence)
 
-                payload_start = (
-                    len(self._buffer) - len(stripped) + len(_JSON_FENCE_START)
-                )
                 self._tool_prefix = self._buffer[:payload_start]
                 self._buffer = self._buffer[payload_start:]
 
-            fence_end = self._buffer.find(_JSON_FENCE_END)
-            if fence_end == -1:
+            call_end = self._buffer.find(self._tool_call_end)
+            if call_end == -1:
                 payload_end = len(self._buffer) - partial_tag_overlap(
-                    self._buffer, _JSON_FENCE_END
+                    self._buffer, self._tool_call_end
                 )
                 if payload_end:
                     self._payload_parts.append(self._buffer[:payload_end])
@@ -258,7 +254,7 @@ class RwkvToolParser(ToolParser):
                 break
 
             payload = self._parse_payload(
-                "".join((*self._payload_parts, self._buffer[:fence_end])).strip(),
+                "".join((*self._payload_parts, self._buffer[:call_end])).strip(),
                 request,
             )
             if payload is None:
@@ -284,7 +280,7 @@ class RwkvToolParser(ToolParser):
             )
             self._tool_prefix = None
             self._payload_parts.clear()
-            self._buffer = self._buffer[fence_end + len(_JSON_FENCE_END) :]
+            self._buffer = self._buffer[call_end + len(self._tool_call_end) :]
             if request.parallel_tool_calls is False:
                 self._tool_parsing_blocked = True
                 self._buffer = ""
@@ -302,3 +298,10 @@ class RwkvToolParser(ToolParser):
         if content := self._flush_pending_tool_text():
             return DeltaMessage(content=content)
         return None
+
+
+class Rwkv7sToolParser(RwkvToolParser):
+    structural_tag_model = "rwkv7s"
+    _tool_call_marker = "<tool_call>"
+    _json_fence_start = None
+    _tool_call_end = "</tool_call>"

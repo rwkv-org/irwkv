@@ -63,6 +63,7 @@ class _RwkvSamplingGraph:
         self.temperature = torch.zeros(capacity, device=device)
         self.top_k = torch.full((capacity,), -1, dtype=torch.int32, device=device)
         self.top_p = torch.ones(capacity, device=device)
+        self.min_p = torch.zeros(capacity, device=device)
         self.num_active = torch.full((1,), capacity, dtype=torch.int32, device=device)
 
         def compute_logits() -> torch.Tensor:
@@ -80,6 +81,8 @@ class _RwkvSamplingGraph:
                 temperature=self.temperature,
                 top_k=self.top_k,
                 top_p=self.top_p,
+                min_p=self.min_p,
+                return_processed_logprobs=False,
                 sample_capacity=capacity,
                 num_active_samples=self.num_active,
             )
@@ -90,7 +93,7 @@ class _RwkvSamplingGraph:
             for _ in range(2):
                 sample_logits(compute_logits())
         torch.cuda.current_stream(device).wait_stream(capture_stream)
-        # Separate graphs let grammar and min-p mask logits before sampling.
+        # Separate graphs let grammar mask logits before sampling.
         self.logits_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.logits_graph, stream=capture_stream):
             self.logits = compute_logits()
@@ -104,6 +107,8 @@ class _RwkvSamplingGraph:
 class RwkvSampler(Sampler):
     """FlashRWKV2 Rapid-Sampling with state isolated by request slot."""
 
+    _processed_logprobs_are_normalized = True
+
     def __init__(
         self,
         sampler: Sampler,
@@ -116,7 +121,7 @@ class RwkvSampler(Sampler):
                 "RWKV Rapid-Sampling does not support custom logits processors"
             )
         flashrwkv2 = _load_flashrwkv2()
-        self._sample = flashrwkv2.infer_sampling_six_parameter_forward_varlen
+        self._sample = flashrwkv2.infer_sampling_forward_varlen
         self._setup_sampling_states = flashrwkv2.setup_sampling_states
         max_num_reqs = self.sampling_states.max_num_reqs
         vocab_size = self.sampling_states.vocab_size
@@ -216,12 +221,14 @@ class RwkvSampler(Sampler):
 
         capacity = next(size for size in self._sampling_graphs if size >= num_active)
         sampling_graph = self._sampling_graphs[capacity]
-        active_slots_np, active_rows, active_slots, active_slots_i64 = (
-            self._stage_active(active_rows_np, input_batch.idx_mapping, idx_mapping_np)
+        _, active_rows, active_slots, active_slots_i64 = self._stage_active(
+            active_rows_np, input_batch.idx_mapping, idx_mapping_np
         )
 
         sampling_graph.hidden_states[:num_active].copy_(
-            hidden_states.index_select(0, active_rows)
+            hidden_states
+            if num_active == num_reqs
+            else hidden_states.index_select(0, active_rows)
         )
         sampling_graph.slot_indices[:num_active].copy_(active_slots)
         sampling_graph.presence_penalty[:num_active].copy_(
@@ -242,20 +249,21 @@ class RwkvSampler(Sampler):
         sampling_graph.top_p[:num_active].copy_(
             self.sampling_states.top_p.gpu[active_slots_i64]
         )
+        sampling_graph.min_p[:num_active].copy_(
+            self.sampling_states.min_p.gpu[active_slots_i64]
+        )
         sampling_graph.num_active.fill_(num_active)
         sampling_graph.logits_graph.replay()
         if apply_grammar_bitmask is not None:
             apply_grammar_bitmask(sampling_graph.logits)
-        if np.any(self.sampling_states.min_p.np[active_slots_np]):
-            self._apply_min_p(
-                sampling_graph.logits[:num_active],
-                active_slots_i64,
-                sampling_graph.temperature[:num_active],
-            )
         sampling_graph.sample_graph.replay()
 
-        sampled = torch.zeros(num_reqs, dtype=torch.int64, device=hidden_states.device)
-        sampled[active_rows] = sampling_graph.sampled[:num_active].to(torch.int64)
+        sampled_active = sampling_graph.sampled[:num_active].to(torch.int64)
+        if num_active == num_reqs:
+            sampled = sampled_active
+        else:
+            sampled = sampled_active.new_zeros(num_reqs)
+            sampled[active_rows] = sampled_active
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             input_batch.seq_lens.new_ones(num_reqs),
             input_batch.seq_lens,
@@ -371,23 +379,6 @@ class RwkvSampler(Sampler):
         self.thinking_budget_state.apply(logits, ctx)
         return logits
 
-    def _apply_min_p(
-        self,
-        logits: torch.Tensor,
-        slots: torch.Tensor,
-        temperature: torch.Tensor,
-    ) -> None:
-        # Compute the cutoff in unscaled logit space using Rapid-Sampling's
-        # current penalties and effective temperature. The provider still
-        # applies both controls and updates the persistent state.
-        logits.nan_to_num_(nan=0.0, posinf=torch.inf, neginf=-torch.inf)
-        scores = self._rapid_penalties.index_select(0, slots)
-        torch.sub(logits, scores, out=scores)
-        min_p = self.sampling_states.min_p.gpu[slots]
-        cutoff = temperature.clamp(0.001, 1000.0) * min_p.log()
-        threshold = scores.amax(dim=-1) + cutoff
-        logits.masked_fill_(scores < threshold[:, None], -torch.inf)
-
     def sample(
         self,
         logits: torch.Tensor,
@@ -400,7 +391,9 @@ class RwkvSampler(Sampler):
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del return_logprobs
+        return_processed_logprobs = (
+            return_logprobs and self.logprobs_mode == "processed_logprobs"
+        )
         input_batch = self._input_batch
         assert input_batch is not None
         if expanded_idx_mapping.shape != idx_mapping.shape:
@@ -409,9 +402,14 @@ class RwkvSampler(Sampler):
         num_reqs = input_batch.num_reqs
         active_rows_np = np.flatnonzero(_finishes_prefill(input_batch))
         num_active = len(active_rows_np)
-        sampled = torch.zeros(num_reqs, dtype=torch.int64, device=logits.device)
         if num_active == 0:
-            return sampled, logits
+            sampled = torch.zeros(num_reqs, dtype=torch.int64, device=logits.device)
+            scores = (
+                torch.full_like(logits, -torch.inf, dtype=torch.float32)
+                if return_processed_logprobs
+                else logits
+            )
+            return sampled, scores
 
         active_slots_np, active_rows, active_slots, active_slots_i64 = (
             self._stage_active(active_rows_np, idx_mapping, idx_mapping_np)
@@ -426,12 +424,7 @@ class RwkvSampler(Sampler):
             expanded_local_pos[active_rows],
             seq_lens_upper_bound_np[active_rows_np],
         )
-        temperature = self.sampling_states.temperature.gpu[active_slots_i64]
-        if np.any(self.sampling_states.min_p.np[active_slots_np]):
-            if active_logits is logits:
-                active_logits = active_logits.clone()
-            self._apply_min_p(active_logits, active_slots_i64, temperature)
-        sampled_active = self._sample(
+        result = self._sample(
             active_logits,
             self._rapid_penalties,
             self._rapid_sampling_states,
@@ -439,12 +432,30 @@ class RwkvSampler(Sampler):
             presence_penalty=self._presence_penalty.gpu[active_slots_i64],
             frequency_penalty=self._frequency_penalty.gpu[active_slots_i64],
             penalty_decay=self._penalty_decay.gpu[active_slots_i64],
-            temperature=temperature,
+            temperature=self.sampling_states.temperature.gpu[active_slots_i64],
             top_k=self.sampling_states.top_k.gpu[active_slots_i64],
             top_p=self.sampling_states.top_p.gpu[active_slots_i64],
+            min_p=self.sampling_states.min_p.gpu[active_slots_i64],
+            return_processed_logprobs=return_processed_logprobs,
         )
-        sampled[active_rows] = sampled_active.to(torch.int64)
-        return sampled, logits
+        if return_processed_logprobs:
+            sampled_active, active_logprobs = result
+            if num_active == num_reqs:
+                scores = active_logprobs
+            else:
+                scores = active_logprobs.new_full(logits.shape, -torch.inf)
+                scores[active_rows] = active_logprobs
+        else:
+            sampled_active = result
+            scores = logits
+
+        sampled_active = sampled_active.to(torch.int64)
+        if num_active == num_reqs:
+            return sampled_active, scores
+
+        sampled = sampled_active.new_zeros(num_reqs)
+        sampled[active_rows] = sampled_active
+        return sampled, scores
 
 
 class RwkvModelState(DefaultModelState):

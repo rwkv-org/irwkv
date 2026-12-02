@@ -424,7 +424,7 @@ mod tests {
         .unwrap_err();
 
         expect_test::expect![
-            "tool parser `definitely_missing_tool_parser` is not registered (choose from: hf, rwkv)"
+            "tool parser `definitely_missing_tool_parser` is not registered (choose from: hf, rwkv, rwkv7s)"
         ]
         .assert_eq(&error.to_report_string());
     }

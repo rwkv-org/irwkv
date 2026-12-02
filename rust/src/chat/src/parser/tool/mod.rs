@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-pub use irwkv_parser::tool::{RwkvToolParser, ToolParser, ToolParserError};
+pub use irwkv_parser::tool::{Rwkv7sToolParser, RwkvToolParser, ToolParser, ToolParserError};
 
 use crate::parser::ParserFactory;
 use crate::request::ChatTool;
@@ -13,6 +13,7 @@ use crate::request::ChatTool;
 /// Canonical public names for registered tool parsers.
 pub mod names {
     pub const RWKV: &str = "rwkv";
+    pub const RWKV7S: &str = "rwkv7s";
 }
 
 /// Constructor signature for one registered tool parser implementation.
@@ -36,7 +37,9 @@ impl ToolParserFactory {
         let mut factory = Self::default();
 
         factory
+            .register_parser::<Rwkv7sToolParser>(names::RWKV7S)
             .register_parser::<RwkvToolParser>(names::RWKV)
+            .register_pattern("rwkv7s", names::RWKV7S)
             .register_pattern("rwkv", names::RWKV);
 
         factory

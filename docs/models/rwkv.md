@@ -29,11 +29,11 @@ Checkpoints must use the canonical `model_type="rwkv"` configuration, safetensor
 
 ### FlashRWKV2 Dependency Contract
 
-`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a5` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
+`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv` and `tokenizers-rwkv` and installs `FlashRWKV2==0.2.0a6` from PyPI. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
 
 - **State & metadata**: `prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_fp16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_metadata`
 - **Fused layer islands**: `infer_embedding_ln0_forward_varlen`, `infer_tmix_postnorm_tokenshift_forward_varlen`, `infer_tmix_wkv_prepare_forward_varlen`, `infer_tmix_wkv7_recurrent_fp32io16_forward_varlen`, `infer_tmix_wkv7_recurrent_fp16_forward_varlen`, `infer_tmix_readout_forward_varlen`, `infer_cmix_forward_varlen`, `infer_post_norm_output_forward_varlen`, `infer_head_linear_all_forward_varlen`
-- **Rapid-Sampling**: `setup_sampling_states`, `infer_sampling_six_parameter_forward_varlen`
+- **Rapid-Sampling**: `setup_sampling_states`, `infer_sampling_forward_varlen`
 - **LightMTP**: `flashrwkv2.mtp.DraftLoop`, state-only WKV recurrence with `r=None`, and live slot copies with `copy_slots_`
 
 ---
@@ -87,7 +87,7 @@ See [CUDA Graph Capture and Kernel Preparation](../usage/serving.md#3-cuda-graph
 
 ## Decoding defaults
 
-RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_six_parameter_forward_varlen`), where `frequency_penalty` is the additive increment and `penalty_decay` decays each request's per-token penalty state.
+RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_forward_varlen`), where `frequency_penalty` is the additive increment and `penalty_decay` decays each request's per-token penalty state.
 
 Unless `--generation-config irwkv` is passed to disable artifact profiles, every RWKV-7 artifact must ship **three standalone `GenerationConfig` files** containing all six Rapid-Sampling fields (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`, `penalty_decay`). Omit `_from_model_config` or set it to `false` so Transformers does not rebuild from `config.json` and drop RWKV-specific fields.
 
@@ -102,10 +102,12 @@ Reference defaults for **G1l** and **G1l-preview** artifacts (`top_k=-1` disable
 ### Profile Selection Precedence
 
 1. **Tools active**: If `tools` are supplied in the request, `tools_generation_config.json` is always selected regardless of `fake_cot_mode`.
-2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/0b9d81e8af959eb5b0ac99033dbd0a392e23321d/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
+2. **Fake Think**: If `chat_template_kwargs.fake_cot_mode` is `true` (default `false`), `fake_think_generation_config.json` is selected and the [canonical `transformers-rwkv` chat template](https://github.com/rwkv-rs/transformers-rwkv/blob/92dd9dba512b5f5806fc47dc39ec66b8dda3c072/temp/rwkv_chat_template.jinja) ends the generation prompt with `<think></think`.
 3. **Open Think**: Default when neither condition above applies (`generation_config.json`).
 
-Explicit request sampling fields override the selected profile. Offline `LLM.chat()` and `LLM.enqueue_chat()` apply the exact same profile selection when `sampling_params` is omitted. `min_p` defaults to `0` (disabled); a positive value filters tokens with probability below `min_p` times the highest token probability after applying current penalties and temperature and before Rapid-Sampling applies `top_k` and `top_p`.
+Explicit request sampling fields override the selected profile. Offline `LLM.chat()` and `LLM.enqueue_chat()` apply the exact same profile selection when `sampling_params` is omitted. FlashRWKV2 applies `min_p` natively in eager and CUDA Graph sampling. It defaults to `0` (disabled). For stochastic sampling, a positive value filters tokens with probability below `min_p` times the highest token probability after penalties and temperature and before `top_k` and `top_p`.
+
+With `--logprobs-mode processed_logprobs`, requests that ask for sampled-token logprobs receive normalized natural log-probabilities from Rapid-Sampling. Stochastic scores include filtering and fractional boundary weights. Greedy scores use the unscaled penalty-adjusted log-softmax before the penalty update. Filtered or masked tokens have a score of `-inf`. Requests without logprobs can still use the sampling CUDA Graph.
 
 ---
 
@@ -118,6 +120,8 @@ Single GPU (`--pipeline-parallel-size 1`) and two-stage pipeline parallelism (`-
 ## Tool calling
 
 The canonical artifact chat template emits `**Tool Call:**` followed by a fenced JSON block (` ```json ... ``` `). Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` (and optionally `--reasoning-parser rwkv` for `<think>...</think>` extraction). Do not pass a copied chat template. See [Quickstart: Tool Calling](../usage/quickstart.md#6-tool-calling).
+
+For RWKV-7S artifacts with the ChatML template, serve with `--enable-auto-tool-choice --tool-call-parser rwkv7s`. This template wraps each JSON call in `<tool_call>...</tool_call>` and ends the assistant turn with `<|im_end|>`.
 
 ---
 
@@ -137,7 +141,8 @@ The canonical artifact chat template emits `**Tool Call:**` followed by a fenced
 | `--mamba-cache-mode` | `none` (prefix caching off) or `align` (prefix caching on); `all` is unsupported |
 | Compilation & CUDA Graph defaults | `CompilationMode.NONE`, `CUDAGraphMode.FULL` (or `NONE` with `--enforce-eager`) |
 | KV offloading / KV connectors / stochastic rounding | Not supported |
-| Rapid-Sampling restrictions | Raw logprobs only (no `processed_logits` / `processed_logprobs`), no custom logits processors, no sampling masks, no trace replay, no expanded logits |
+| Rapid-Sampling logprobs modes | `raw_logprobs`, `raw_logits`, and `processed_logprobs` |
+| Rapid-Sampling restrictions | No `processed_logits`, custom logits processors, sampling masks, trace replay, or expanded logits |
 
 ---
 

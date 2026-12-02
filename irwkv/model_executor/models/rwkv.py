@@ -45,7 +45,7 @@ from .utils import (
     maybe_prefix,
 )
 
-_FLASHRWKV2_VERSION = "0.2.0a5"
+_FLASHRWKV2_VERSION = "0.2.0a6"
 
 
 class _FlashRWKVStateHandle(Protocol):
@@ -71,7 +71,7 @@ _FLASHRWKV2_APIS = (
     "infer_embedding_ln0_forward_varlen",
     "infer_head_linear_all_forward_varlen",
     "infer_post_norm_output_forward_varlen",
-    "infer_sampling_six_parameter_forward_varlen",
+    "infer_sampling_forward_varlen",
     "infer_tmix_postnorm_tokenshift_forward_varlen",
     "infer_tmix_readout_forward_varlen",
     "infer_tmix_wkv7_recurrent_fp16_forward_varlen",
@@ -501,8 +501,6 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
 
     def prepare_metadata_ticket(self, metadata: RwkvAttentionMetadata) -> object:
         if metadata.is_live:
-            assert metadata.num_active_tokens is not None
-            assert metadata.num_active_sequences is not None
             ticket = self._prepare_live_ticket(metadata)
             if metadata.retain_ticket:
                 self._live_graph_tickets.append(ticket)

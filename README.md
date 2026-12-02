@@ -7,7 +7,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13.0-EE4C2C?logo=pytorch&logoColor=white)](requirements/rwkv.txt)
-[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a4-00A8E8)](requirements/rwkv.txt)
+[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a6-00A8E8)](requirements/rwkv.txt)
 [![CUDA](https://img.shields.io/badge/Backend-CUDA-76B900)](docs/models/rwkv.md)
 
 English | [简体中文](README_CN.md)
@@ -41,7 +41,7 @@ Serving RWKV-7 at scale requires continuous batching, recurrent state pools, Ope
 
 - **Constant-Memory Recurrent State Pool**: Replaces growing KV caches with static per-slot TMix/CMix BF16 shift states and WKV recurrent states managed by the scheduler, with optional block-aligned copy-on-write prefix caching, sub-block `--prefix-match-unit` hashing, and multi-turn state continuation.
 - **FP16 Serving Default & FP32 Train–Infer Parity**: Defaults to BF16 weights/activations/shift states, FP32 accumulation and LM-head logits, and **FP16 WKV state** (`--mamba-ssm-cache-dtype float16`) with FlashRWKV2 DeltaLog memory budgeting for high-concurrency serving. For RL rollouts, evaluation, and sampling-parameter search, pass `--mamba-ssm-cache-dtype float32` to match FP32 training recurrence.
-- **Full CUDA Graph + Structured Output Fast Path**: Runs `RwkvForCausalLM` with `CompilationMode.NONE` and full live-metadata CUDA Graph capture, paired with split-graph FlashRWKV2 Rapid-Sampling (`logits_graph` → optional grammar bitmask → `sample_graph`) so JSON Schema / grammar structured outputs stay on the graphed path.
+- **Full CUDA Graph + Structured Output Fast Path**: Runs `RwkvForCausalLM` with `CompilationMode.NONE` and full live-metadata CUDA Graph capture, paired with split-graph FlashRWKV2 Rapid-Sampling (`logits_graph` → optional grammar bitmask → `sample_graph`, with native `min_p` and optional `--logprobs-mode processed_logprobs`) so JSON Schema / grammar structured outputs stay on the graphed path.
 - **Native RWKV Decoding, Reasoning & Tool Calling**: Auto-selects the artifact's standalone Open Think, Fake Think (`fake_cot_mode`), and Tools 6-parameter Rapid-Sampling profiles, alongside native `--reasoning-parser rwkv` and `--tool-call-parser rwkv`.
 - **RL & Multi-Tenant Ready**: Serves unmerged FP32 PEFT **LoRA / NoRA** adapters inside captured CUDA Graphs (including versioned runtime load/unload via `/v1/load_lora_adapter`), and supports online checkpoint weight updates over `nccl` or `ipc`.
 - **Optional Rust Frontend (`irwkv-rs`)**: Set `IRWKV_USE_RUST_FRONTEND=1` to run an Axum-based HTTP + optional gRPC (`--grpc-port`) frontend and incremental Rust detokenizer over ZMQ, or `IRWKV_USE_RUST_BENCH=1` for the native Rust benchmark client.
@@ -73,7 +73,7 @@ flowchart LR
 
 ### Install from Source
 
-Create a dedicated project `.venv` and install the pinned build and RWKV runtime dependencies (`torch==2.13.0`, `FlashRWKV2==0.2.0a4`, and pinned `transformers-rwkv` / `tokenizers-rwkv` commits):
+Create a dedicated project `.venv` and install the pinned build and RWKV runtime dependencies (`torch==2.13.0`, `FlashRWKV2==0.2.0a6`, and pinned `transformers-rwkv` / `tokenizers-rwkv` commits):
 
 ```bash
 git clone https://github.com/rwkv-org/irwkv.git

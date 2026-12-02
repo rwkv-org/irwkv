@@ -7,7 +7,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13.0-EE4C2C?logo=pytorch&logoColor=white)](requirements/rwkv.txt)
-[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a4-00A8E8)](requirements/rwkv.txt)
+[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a6-00A8E8)](requirements/rwkv.txt)
 [![CUDA](https://img.shields.io/badge/Backend-CUDA-76B900)](docs/models/rwkv.md)
 
 [English](README.md) | 简体中文
@@ -41,7 +41,7 @@
 
 - **恒定显存的循环状态池**：以调度器托管的固定槽位（BF16 TMix/CMix Shift 状态 + WKV 循环状态）取代随长度增长的 KV Cache；按需开启块对齐写时复制（COW）前缀缓存、细粒度 `--prefix-match-unit` 哈希匹配与多轮最新检查点续推。
 - **默认 FP16 高并发状态与可选 FP32 训推一致**：默认采用 BF16 权重/激活/Shift 状态、FP32 累加与 Head Logits，并默认使用 **FP16 WKV 状态**（`--mamba-ssm-cache-dtype float16`）配合 FlashRWKV2 DeltaLog 显存预算实现高并发推理；RL Rollout、严格评测与采样参数搜索请显式传入 `--mamba-ssm-cache-dtype float32` 以对齐 FP32 训练递推。
-- **全图 CUDA Graph 与结构化输出快速路径**：`RwkvForCausalLM` 默认采用 `CompilationMode.NONE` 与完整 Live-Metadata CUDA Graph 捕获；采样侧采用两段独立 CUDA Graph（`logits_graph` → 可选语法位掩码 → `sample_graph`），即使开启 JSON Schema / 语法约束输出也无需回退到 Eager 路径。
+- **全图 CUDA Graph 与结构化输出快速路径**：`RwkvForCausalLM` 默认采用 `CompilationMode.NONE` 与完整 Live-Metadata CUDA Graph 捕获；采样侧采用两段独立 CUDA Graph（`logits_graph` → 可选语法位掩码 → `sample_graph`，原生支持 `min_p` 与 `--logprobs-mode processed_logprobs`），即使开启 JSON Schema / 语法约束输出也无需回退到 Eager 路径。
 - **原生 RWKV 解码配置、思考解析与工具调用**：自动加载并按请求模式切换 Open Think、Fake Think（`fake_cot_mode`）与 Tools 三套六参数 Rapid-Sampling 配置，原生提供 `--reasoning-parser rwkv` 与 `--tool-call-parser rwkv`。
 - **面向 RL 与多租户的 PEFT / 热更新**：在保持已捕获 CUDA Graph 有效的前提下直接服务未合并 FP32 **LoRA / NoRA** 适配器（支持 `/v1/load_lora_adapter` 运行时多版本热加载与请求隔离），并通过原生 `nccl` / `ipc` 后端支持在线权重更新。
 - **可选 Rust 前端（`irwkv-rs`）**：设置 `IRWKV_USE_RUST_FRONTEND=1` 启用基于 Axum 的高性能 HTTP + 可选 gRPC（`--grpc-port`）前端与增量去分词，或设置 `IRWKV_USE_RUST_BENCH=1` 使用 Rust 原生压测客户端。
@@ -73,7 +73,7 @@ flowchart LR
 
 ### 源码安装
 
-创建独立的项目虚拟环境 `.venv` 并安装锁定的构建依赖与 RWKV 运行时依赖（含 `torch==2.13.0`、`FlashRWKV2==0.2.0a4` 及锁定提交的 `transformers-rwkv` / `tokenizers-rwkv`）：
+创建独立的项目虚拟环境 `.venv` 并安装锁定的构建依赖与 RWKV 运行时依赖（含 `torch==2.13.0`、`FlashRWKV2==0.2.0a6` 及锁定提交的 `transformers-rwkv` / `tokenizers-rwkv`）：
 
 ```bash
 git clone https://github.com/rwkv-org/irwkv.git

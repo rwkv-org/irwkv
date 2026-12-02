@@ -81,13 +81,18 @@ fn factory_creates_registered_parser_for_model() {
 }
 
 #[test]
-fn factory_registers_rwkv_parser() {
+fn factory_registers_rwkv_parsers() {
     let factory = ToolParserFactory::new();
-    assert_eq!(factory.list(), vec![names::RWKV.to_string()]);
+    assert_eq!(factory.list(), vec![names::RWKV, names::RWKV7S]);
     assert_eq!(
         factory.resolve_name_for_model("rwkv-rs/rwkv7"),
         Some(names::RWKV)
     );
     factory.create_for_model("rwkv-rs/rwkv7", &[]).unwrap();
+    assert_eq!(
+        factory.resolve_name_for_model("rwkv-rs/RWKV7S-Chat"),
+        Some(names::RWKV7S)
+    );
+    factory.create_for_model("rwkv-rs/RWKV7S-Chat", &[]).unwrap();
     assert_eq!(factory.resolve_name_for_model("Qwen/Qwen3"), None);
 }
