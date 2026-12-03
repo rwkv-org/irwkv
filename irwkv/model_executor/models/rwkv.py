@@ -50,7 +50,7 @@ from .utils import (
     maybe_prefix,
 )
 
-_FLASHRWKV2_VERSION = "0.2.0a7"
+_FLASHRWKV2_VERSION = "0.2.0a8"
 
 
 class _FlashRWKVStateHandle(Protocol):

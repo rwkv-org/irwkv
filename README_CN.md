@@ -7,7 +7,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13.0-EE4C2C?logo=pytorch&logoColor=white)](requirements/rwkv.txt)
-[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a6-00A8E8)](requirements/rwkv.txt)
+[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a8-00A8E8)](requirements/rwkv.txt)
 [![CUDA](https://img.shields.io/badge/Backend-CUDA-76B900)](docs/models/rwkv.md)
 
 [English](README.md) | 简体中文
@@ -73,7 +73,7 @@ flowchart LR
 
 ### 源码安装
 
-创建独立的项目虚拟环境 `.venv` 并安装锁定的构建依赖与 RWKV 运行时依赖（含 `torch==2.13.0`、`FlashRWKV2==0.2.0a6` 及锁定提交的 `transformers-rwkv` / `tokenizers-rwkv`）：
+创建独立的项目虚拟环境 `.venv` 并安装锁定的构建依赖与 RWKV 运行时依赖（含 `torch==2.13.0`、`FlashRWKV2==0.2.0a8` 及锁定提交的 `transformers-rwkv` / `tokenizers-rwkv`）：
 
 ```bash
 git clone https://github.com/rwkv-org/irwkv.git
