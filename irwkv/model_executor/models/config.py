@@ -172,7 +172,9 @@ class RwkvForCausalLMConfig(VerifyAndUpdateConfig):
 
         if cache_config.mamba_ssm_cache_dtype == "auto":
             cache_config.mamba_ssm_cache_dtype = (
-                "float32" if model_config.quantization == "fp8" else "float16"
+                "float32"
+                if model_config.quantization in ("fp8", "nvfp4_mixed")
+                else "float16"
             )
         elif cache_config.mamba_ssm_cache_dtype not in ("float16", "float32"):
             raise ValueError("RWKV WKV state supports float16 or float32")

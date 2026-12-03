@@ -460,6 +460,8 @@ class EngineArgs:
     load_format: str | LoadFormats = LoadConfig.load_format
     config_format: str = ModelConfig.config_format
     dtype: ModelDType = ModelConfig.dtype
+    # Keep explicit BF16 opt-outs as strings until ModelConfig resolves the
+    # checkpoint and architecture defaults.
     quantization: str | None = ModelConfig.quantization
     kv_cache_dtype: CacheDType = CacheConfig.cache_dtype
     seed: int = ModelConfig.seed

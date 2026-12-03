@@ -398,18 +398,19 @@ def _copy_and_restore_kernel_tensors(layer: torch.nn.Module, info: LayerReloadin
     assert info.kernel_tensors is not None
     parameters, buffers = info.kernel_tensors
     non_persistent = info.kernel_non_persistent_buffers
+    quant_method = getattr(layer, "quant_method", None)
     loaded_tensor_names = {name for name, _ in info.loaded_weights}
     for name, param in parameters.items():
-        if (
-            getattr(layer, "quant_method", None) is None
-            and name not in loaded_tensor_names
-        ):
+        if quant_method is None and name not in loaded_tensor_names:
             continue
         param.data.copy_(getattr(layer, name))
     for name, buffer in buffers.items():
         if name not in layer._buffers:
             continue
-        if name in non_persistent and name not in loaded_tensor_names:
+        # Untouched checkpoint scales (including global scales) stay resident.
+        if name not in loaded_tensor_names and (
+            name in non_persistent or (quant_method is None and name.endswith("_scale"))
+        ):
             continue
         buffer.data.copy_(getattr(layer, name))
 

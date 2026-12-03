@@ -1,212 +1,106 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import lru_cache
+from typing import TYPE_CHECKING, cast
+
 import torch
 
-from irwkv.triton_utils import tl, triton
+if TYPE_CHECKING:
+    from flashinfer.fused_moe import MoELayer
 
 
-@triton.jit
-def _expert_offsets(
-    Ids,
-    Cursors,
-    Padded,
-    Size: tl.constexpr,
-    Experts: tl.constexpr,
-    Bins: tl.constexpr,
-    Block: tl.constexpr,
-):
-    bins = tl.arange(0, Bins)
-    lanes = tl.arange(0, 1024)
-    counts = tl.full((Bins,), 0, tl.int32)
-    for start in range(tl.cdiv(Size, 1024)):
-        ids = tl.load(
-            Ids + start * 1024 + lanes, start * 1024 + lanes < Size, other=-1
-        ).to(tl.int32)
-        ids = tl.where(ids < Experts, ids, -1)
-        counts += tl.histogram(ids, Bins)
-    blocks = tl.cdiv(counts, Block)
-    offsets = (tl.cumsum(blocks) - blocks) * Block
-    tl.store(Cursors + bins, offsets, bins < Experts)
-    tl.store(Padded, tl.sum(blocks, 0) * Block)
+@lru_cache(maxsize=64)
+def _get_moe_layer(
+    device: torch.device,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    precision: str,
+    hidden_size: int,
+    token_capacity: int,
+    _stream_handle: int,
+) -> "MoELayer | None":
+    # Scratch is sized by hidden width and token bucket and cannot be shared
+    # by concurrent launches on separate streams.
+    from flashinfer.fused_moe import (
+        BackendOptions,
+        CuTileFp8PerTensorBf16Config,
+        ExecutionConfig,
+        ExpertConfig,
+        MoEConfig,
+        MoELayer,
+        QuantConfig,
+        QuantFormat,
+        ReLU2,
+        RoutingConfig,
+        SM12xNvfp4Bf16Config,
+    )
 
-
-@triton.jit
-def _assign_tokens(
-    Ids,
-    Cursors,
-    Sorted,
-    BlockExperts,
-    Size: tl.constexpr,
-    Experts: tl.constexpr,
-    Block: tl.constexpr,
-    Tile: tl.constexpr,
-):
-    routes = tl.program_id(0) * Tile + tl.arange(0, Tile)
-    expert = tl.load(Ids + routes, routes < Size, other=-1).to(tl.int32)
-    valid = (expert >= 0) & (expert < Experts)
-    offset = tl.atomic_add(Cursors + expert, 1, valid, sem="relaxed")
-    tl.store(Sorted + offset, routes, valid)
-    tl.store(BlockExperts + offset // Block, expert, valid & (offset % Block == 0))
-
-
-def moe_align_block_size_triton(
-    topk_ids: torch.Tensor, num_experts: int, block_size: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Group flattened token routes by expert and pad each group to a tile."""
-    size = topk_ids.numel()
-    capacity = min(size, num_experts) * (block_size - 1) + size
-    capacity = triton.cdiv(capacity, block_size) * block_size
-    sorted_ids = topk_ids.new_full((capacity,), size, dtype=torch.int32)
-    expert_ids = topk_ids.new_empty((capacity // block_size,), dtype=torch.int32)
-    padded = topk_ids.new_empty((), dtype=torch.int32)
-    cursors = topk_ids.new_empty((num_experts,), dtype=torch.int32)
-    with torch.accelerator.device_index(topk_ids.device.index):
-        _expert_offsets[(1,)](
-            topk_ids,
-            cursors,
-            padded,
-            size,
-            num_experts,
-            triton.next_power_of_2(num_experts),
-            block_size,
-        )
-        _assign_tokens[(triton.cdiv(size, 256),)](
-            topk_ids,
-            cursors,
-            sorted_ids,
-            expert_ids,
-            size,
-            num_experts,
-            block_size,
-            256,
-        )
-    return sorted_ids, expert_ids, padded
-
-
-@triton.jit
-def fused_moe_kernel(
-    A,
-    B,
-    C,
-    AScale,
-    BScale,
-    RouteWeights,
-    Sorted,
-    Experts,
-    Padded,
-    Routes: tl.constexpr,
-    NumExperts: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    InputTopK: tl.constexpr,
-    Naive: tl.constexpr,
-    FP8: tl.constexpr,
-    SCALE_EXPERT_STRIDE: tl.constexpr,
-    SCALE_CHANNEL_STRIDE: tl.constexpr,
-    RELU2: tl.constexpr,
-    MUL_ROUTED_WEIGHT: tl.constexpr,
-    M: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    tile = tl.program_id(0)
-    if Naive:
-        expert = tl.load(Sorted + tile).to(tl.int32)
-        routes = tl.where(tl.arange(0, M) == 0, tile, Routes)
+    candidate: CuTileFp8PerTensorBf16Config | SM12xNvfp4Bf16Config
+    if precision == "fp8":
+        candidate = CuTileFp8PerTensorBf16Config()
+        weight_format = QuantFormat.FP8PerTensor
     else:
-        if tile * M >= tl.load(Padded):
-            return
-        expert = tl.load(Experts + tile)
-        routes = tl.load(Sorted + tile * M + tl.arange(0, M))
-    valid = routes < Routes
-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    if expert < 0 or expert >= NumExperts:
-        tl.store(
-            C + routes[:, None] * N + cols[None, :],
-            0,
-            valid[:, None] & (cols[None, :] < N),
+        candidate = SM12xNvfp4Bf16Config()
+        weight_format = QuantFormat.NVFP4
+
+    try:
+        return MoELayer(
+            MoEConfig(
+                routing=RoutingConfig(num_experts=num_experts, top_k=top_k),
+                quant=QuantConfig(weight=weight_format, activation=QuantFormat.BF16),
+                experts=ExpertConfig(intermediate_size=intermediate_size),
+                activation=ReLU2(),
+                backend=BackendOptions(candidates=(candidate,)),
+                execution=ExecutionConfig(tune_max_num_tokens=token_capacity),
+            ),
+            device=device,
         )
-        return
-    rows = routes // InputTopK
-    k = tl.arange(0, BK)
-    acc = tl.full((M, BN), 0, tl.float32)
-    for start in range(tl.cdiv(K, BK)):
-        channels = start * BK + k
-        a = tl.load(
-            A + rows[:, None] * K + channels[None, :],
-            valid[:, None] & (channels[None, :] < K),
-            other=0.0,
-        )
-        b = tl.load(
-            B + (expert.to(tl.int64) * N + cols[None, :]) * K + channels[:, None],
-            (cols[None, :] < N) & (channels[:, None] < K),
-            other=0.0,
-        )
-        acc = tl.dot(a, b, acc)
-    if FP8:
-        a_scale = tl.load(AScale + rows, valid, other=0)
-        b_scale = tl.load(
-            BScale + expert * SCALE_EXPERT_STRIDE + cols * SCALE_CHANNEL_STRIDE,
-            cols < N,
-            other=0.0,
-        )
-        acc = acc * a_scale[:, None] * b_scale[None, :]
-    rounded = acc.to(tl.bfloat16).to(tl.float32)
-    if RELU2:
-        positive = tl.maximum(rounded, 0.0)
-        acc = positive * positive
-    if MUL_ROUTED_WEIGHT:
-        weights = tl.load(RouteWeights + routes, valid, other=0)
-        acc = rounded * weights[:, None]
-    tl.store(
-        C + routes[:, None] * N + cols[None, :],
-        acc,
-        valid[:, None] & (cols[None, :] < N),
+    except RuntimeError:
+        if precision == "fp8":
+            return None
+        raise
+
+
+def _cutlass_fp8_moe(
+    hidden_states: torch.Tensor,
+    up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_scale: torch.Tensor,
+) -> torch.Tensor:
+    from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
+
+    hidden = hidden_states.shape[1]
+    x_absmax = hidden_states.float().abs().amax().clamp_min(1e-12)
+    x_scale = (x_absmax / 448.0).reshape(())
+    x_fp8 = (
+        (hidden_states.float() / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     )
-
-
-@triton.jit
-def _quantize_rows(X, Quantized, Scales, Width: tl.constexpr, Block: tl.constexpr):
-    row = tl.program_id(0)
-    cols = tl.arange(0, Block)
-    x = tl.load(X + row * Width + cols, cols < Width, other=0).to(tl.float32)
-    scale = tl.maximum(tl.max(tl.abs(x), 0), 1e-12) / 448.0
-    tl.store(Scales + row, scale)
-    tl.store(Quantized + row * Width + cols, x / scale, cols < Width)
-
-
-@triton.jit
-def _moe_sum(
-    X,
-    Out,
-    TopkIds,
-    NumExperts: tl.constexpr,
-    Width: tl.constexpr,
-    TopK: tl.constexpr,
-    Routes: tl.constexpr,
-    Block: tl.constexpr,
-):
-    row = tl.program_id(0)
-    cols = tl.program_id(1) * Block + tl.arange(0, Block)
-    experts = tl.arange(0, Routes)
-    route = tl.load(TopkIds + row * TopK + experts, experts < TopK, other=-1)
-    valid = (route >= 0) & (route < NumExperts)
-    x = tl.load(
-        X + (row * TopK + experts[:, None]) * Width + cols[None, :],
-        valid[:, None] & (cols[None, :] < Width),
-        other=0,
+    # Estimate post-ReLU^2 dynamic range without host sync (CUDA-graph safe).
+    act_scale = (
+        (((x_absmax * up_scale.amax() * 448.0 * (hidden**0.5) * 0.25) ** 2) / 448.0)
+        .clamp_min(1e-6)
+        .reshape(())
     )
-    tl.store(Out + row * Width + cols, tl.sum(x.to(tl.float32), 0), cols < Width)
-
-
-def _quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    quantized = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    scales = x.new_empty((x.shape[0],), dtype=torch.float32)
-    _quantize_rows[(x.shape[0],)](
-        x, quantized, scales, x.shape[1], triton.next_power_of_2(x.shape[1])
-    )
-    return quantized, scales
+    return cutlass_fused_moe(
+        x_fp8,
+        topk_ids,
+        topk_weights,
+        up_proj,
+        down_proj,
+        output_dtype=torch.bfloat16,
+        quant_scales=[
+            (up_scale * x_scale).float(),
+            act_scale.reciprocal().float(),
+            (down_scale * act_scale).float(),
+            x_scale.float(),
+        ],
+        activation_type=ActivationType.Relu2,
+    )[0]
 
 
 def fused_moe(
@@ -216,118 +110,118 @@ def fused_moe(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     *,
-    use_fp8_w8a8: bool = False,
-    a_scale: torch.Tensor | None = None,
+    precision: str = "bf16",
     up_scale: torch.Tensor | None = None,
     down_scale: torch.Tensor | None = None,
+    up_global_scale: torch.Tensor | None = None,
+    down_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run a non-gated routed MLP with squared ReLU and per-channel FP8 scales."""
-    num_tokens, top_k = topk_ids.shape
-    num_experts, intermediate, hidden = up_proj.shape
+    """Run a routed MLP with squared ReLU on BF16 activations."""
+    num_tokens, hidden = hidden_states.shape
     if num_tokens == 0:
         return hidden_states.new_empty((0, hidden))
 
-    num_routes = num_tokens * top_k
-    if num_routes > 512 and intermediate >= 128:
-        block_m, block_n, num_stages = (32 if num_routes < 4096 else 64), 128, 4
-    else:
-        block_m, block_n, num_stages = 16, 64, 3
-    block_k = 64
-    up_expert_stride = 0 if up_scale is None else up_scale.stride(0)
-    down_expert_stride = 0 if down_scale is None else down_scale.stride(0)
-    up_channel_stride = (
-        up_scale.stride(1)
-        if up_scale is not None and up_scale.numel() > num_experts
-        else 0
+    topk_ids = topk_ids.to(dtype=torch.int32, memory_format=torch.contiguous_format)
+    topk_weights = topk_weights.to(
+        dtype=torch.float32, memory_format=torch.contiguous_format
     )
-    down_channel_stride = (
-        down_scale.stride(1)
-        if down_scale is not None and down_scale.numel() > num_experts
-        else 0
-    )
-    naive_block_assignment = num_routes <= 64
-    if naive_block_assignment:
-        sorted_ids = expert_ids = padded = topk_ids
-        num_blocks = num_routes
-    else:
-        sorted_ids, expert_ids, padded = moe_align_block_size_triton(
-            topk_ids, num_experts, block_m
-        )
-        num_blocks = expert_ids.numel()
+    if precision == "bf16":
+        from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
 
-    with torch.accelerator.device_index(hidden_states.device.index):
-        if use_fp8_w8a8 and a_scale is None:
-            hidden_states, a_scale = _quantize(hidden_states)
-        activated = hidden_states.new_empty(
-            (num_routes, intermediate), dtype=torch.bfloat16
-        )
-        fused_moe_kernel[(num_blocks, triton.cdiv(intermediate, block_n))](
+        return cutlass_fused_moe(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            up_proj,
+            down_proj,
+            output_dtype=torch.bfloat16,
+            quant_scales=[],
+            activation_type=ActivationType.Relu2,
+        )[0]
+
+    from flashinfer.fused_moe import MoEActivationPack, MoEWeightPack
+
+    assert up_scale is not None and down_scale is not None
+    weights = {
+        "w1": up_proj,
+        "w2": down_proj,
+        "w1_scale": up_scale,
+        "w2_scale": down_scale,
+    }
+    if precision == "nvfp4":
+        assert up_global_scale is not None and down_global_scale is not None
+        weights["w1_global_scale"] = up_global_scale
+        weights["w2_global_scale"] = down_global_scale
+        backend_key = "sm12x_nvfp4_bf16"
+    else:
+        backend_key = "cutile_fp8_per_tensor"
+
+    num_experts, intermediate_size, _ = up_proj.shape
+    # Keep FlashInfer's default tuning range for normal batches.
+    token_capacity = 1 << max(13, (num_tokens - 1).bit_length())
+    layer = _get_moe_layer(
+        hidden_states.device,
+        num_experts,
+        topk_ids.shape[1],
+        intermediate_size,
+        precision,
+        hidden,
+        token_capacity,
+        torch.cuda.current_stream(hidden_states.device).cuda_stream,
+    )
+    if layer is None:
+        return _cutlass_fp8_moe(
             hidden_states,
             up_proj,
-            activated,
-            a_scale,
-            up_scale,
-            topk_weights,
-            sorted_ids,
-            expert_ids,
-            padded,
-            num_routes,
-            num_experts,
-            intermediate,
-            hidden,
-            top_k,
-            naive_block_assignment,
-            use_fp8_w8a8,
-            up_expert_stride,
-            up_channel_stride,
-            True,
-            False,
-            block_m,
-            block_n,
-            block_k,
-            num_warps=4,
-            num_stages=num_stages,
-        )
-        down_a_scale = None
-        if use_fp8_w8a8:
-            activated, down_a_scale = _quantize(activated)
-        routed = hidden_states.new_empty((num_routes, hidden), dtype=torch.bfloat16)
-        fused_moe_kernel[(num_blocks, triton.cdiv(hidden, block_n))](
-            activated,
             down_proj,
-            routed,
-            down_a_scale,
-            down_scale,
             topk_weights,
-            sorted_ids,
-            expert_ids,
-            padded,
-            num_routes,
-            num_experts,
-            hidden,
-            intermediate,
-            1,
-            naive_block_assignment,
-            use_fp8_w8a8,
-            down_expert_stride,
-            down_channel_stride,
-            False,
-            True,
-            block_m,
-            block_n,
-            block_k,
-            num_warps=4,
-            num_stages=num_stages,
-        )
-        out = routed.new_empty((num_tokens, hidden), dtype=torch.bfloat16)
-        _moe_sum[(num_tokens, triton.cdiv(hidden, 128))](
-            routed,
-            out,
             topk_ids,
-            num_experts,
-            hidden,
-            top_k,
-            triton.next_power_of_2(top_k),
-            128,
+            up_scale,
+            down_scale,
         )
-    return out
+    return cast(
+        torch.Tensor,
+        layer(
+            MoEActivationPack(
+                hidden_states, None, topk_ids=topk_ids, topk_weights=topk_weights
+            ),
+            MoEWeightPack({backend_key: weights}),
+        ),
+    )
+
+
+@torch.no_grad()
+def quantize_fp8_expert_weight(
+    weight_bf16: torch.Tensor,
+    out_weight: torch.Tensor,
+    out_scale: torch.Tensor,
+) -> None:
+    """Quantize each expert with one FP32 dequantization scale."""
+    for expert in range(weight_bf16.shape[0]):
+        weight = weight_bf16[expert].to(device=out_weight.device, dtype=torch.float32)
+        scale = weight.abs().amax().clamp_min_(1e-12) / 448.0
+        out_weight[expert].copy_((weight / scale).clamp_(-448.0, 448.0))
+        out_scale[expert].copy_(scale)
+
+
+@torch.no_grad()
+def quantize_nvfp4_expert_weight(
+    weight_bf16: torch.Tensor,
+    out_weight: torch.Tensor,
+    out_scale: torch.Tensor,
+    out_global_scale: torch.Tensor,
+) -> None:
+    """Write packed NVFP4 weights and swizzled block scales in place."""
+    from flashinfer import fp4_quantize
+
+    for expert in range(weight_bf16.shape[0]):
+        weight = weight_bf16[expert].to(out_weight.device).contiguous()
+        if weight.dtype == torch.float32:
+            weight = weight.to(torch.bfloat16)
+        gs = ((448.0 * 6.0) / weight.float().abs().amax().clamp_min_(1e-12)).reshape(1)
+        quantized, scale = fp4_quantize(
+            weight, gs, sf_vec_size=16, is_sf_swizzled_layout=True
+        )
+        out_weight[expert].copy_(quantized.view(torch.uint8))
+        out_scale[expert].copy_(scale.view(torch.float8_e4m3fn))
+        out_global_scale[expert : expert + 1].copy_(gs.reciprocal())
