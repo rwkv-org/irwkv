@@ -20,9 +20,11 @@ from .interfaces import SupportsEagle3
 from .rwkv import (
     RwkvDecoderLayer,
     RwkvForCausalLM,
+    RwkvFp8Linear,
     RwkvModel,
     RwkvStateLayer,
     _load_flashrwkv2,
+    _register_fp8_weight,
 )
 from .utils import make_empty_intermediate_tensors_factory
 
@@ -123,10 +125,14 @@ class Rwkv7sStateLayer(RwkvStateLayer):
 
 
 class Rwkv7sMLP(nn.Module):
-    def __init__(self, hidden: int, intermediate: int) -> None:
+    def __init__(self, hidden: int, intermediate: int, *, fp8: bool = False) -> None:
         super().__init__()
-        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
-        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+        if fp8:
+            self.up_proj = RwkvFp8Linear(hidden, intermediate)
+            self.down_proj = RwkvFp8Linear(intermediate, hidden)
+        else:
+            self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+            self.down_proj = nn.Linear(intermediate, hidden, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.up_proj(hidden_states).relu().square())
@@ -148,28 +154,42 @@ class Rwkv7sTopkRouter(nn.Module):
 
 
 class Rwkv7sExperts(nn.Module):
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, fp8: bool = False) -> None:
         super().__init__()
         experts = config.num_experts
         hidden = config.hidden_size
         intermediate = config.moe_intermediate_size
-        self.up_proj = nn.Parameter(torch.empty(experts, intermediate, hidden))
-        self.down_proj = nn.Parameter(torch.empty(experts, hidden, intermediate))
+        self.fp8 = fp8
+        if fp8:
+            _register_fp8_weight(self, "up_proj", (experts, intermediate, hidden))
+            _register_fp8_weight(self, "down_proj", (experts, hidden, intermediate))
+        else:
+            self.up_proj = nn.Parameter(torch.empty(experts, intermediate, hidden))
+            self.down_proj = nn.Parameter(torch.empty(experts, hidden, intermediate))
 
     def forward(self, hidden_states, topk_ids, topk_weights):
         return fused_moe(
-            hidden_states, self.up_proj, self.down_proj, topk_weights, topk_ids
+            hidden_states,
+            self.up_proj,
+            self.down_proj,
+            topk_weights,
+            topk_ids,
+            use_fp8_w8a8=self.fp8,
+            up_scale=self.up_proj_scale if self.fp8 else None,
+            down_scale=self.down_proj_scale if self.fp8 else None,
         )
 
 
 class Rwkv7sFeedForward(nn.Module):
-    def __init__(self, config: Any, prefix: str) -> None:
+    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
         super().__init__()
         hidden, rank = config.hidden_size, config.deep_embed_dim
         self.x_k = nn.Parameter(torch.empty(hidden))
         self.gate = Rwkv7sTopkRouter(config)
-        self.experts = Rwkv7sExperts(config)
-        self.shared_experts = Rwkv7sMLP(hidden, config.shared_expert_intermediate_size)
+        self.experts = Rwkv7sExperts(config, fp8=fp8)
+        self.shared_experts = Rwkv7sMLP(
+            hidden, config.shared_expert_intermediate_size, fp8=fp8
+        )
         self.s_emb = nn.Embedding(config.vocab_size, rank * rank)
         self.s1 = nn.Parameter(torch.empty(hidden, rank))
         self.s2 = nn.Parameter(torch.empty(rank, hidden))
@@ -240,10 +260,7 @@ class Rwkv7sDecoderLayer(RwkvDecoderLayer):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if metadata is None:
             # The profile run has no cache allocation yet.
-            receptance, _ = self.linear_attn.r_proj(hidden_states)
-            key, _ = self.linear_attn.k_proj(hidden_states)
-            value, _ = self.linear_attn.v_proj(hidden_states)
-            mixed, _ = self.linear_attn.o_proj(receptance + key + value)
+            mixed, value = self.linear_attn.profile_forward(hidden_states)
             scores, routes = (mixed.float() @ self.mlp.gate.weight.T).topk(
                 self.mlp.gate.top_k
             )

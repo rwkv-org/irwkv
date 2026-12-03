@@ -180,6 +180,8 @@ class ModelConfig:
     - "bfloat16" for a balance between precision and range.
     - "float" is shorthand for FP32 precision.
     - "float32" for FP32 precision."""
+    quantization: str | None = None
+    """Weight quantization method. RWKV-7 and RWKV-7S support `fp8`."""
     seed: int = 0
     """Random seed for reproducibility.
 
@@ -980,8 +982,23 @@ class ModelConfig:
         return "none"
 
     def _verify_quantization(self) -> None:
-        if self.model_arch_config.quantization_config is not None:
-            raise ValueError("RWKV requires unquantized BF16 weights.")
+        checkpoint_config = self.model_arch_config.quantization_config
+        if checkpoint_config is not None:
+            method = checkpoint_config.get("quant_method")
+            if method != "fp8":
+                raise ValueError(
+                    f"Unsupported checkpoint quantization method: {method!r}"
+                )
+            if self.quantization is None:
+                self.quantization = method
+        if self.quantization is not None and (
+            self.quantization != "fp8"
+            or self.architecture not in ("RwkvForCausalLM", "Rwkv7sForCausalLM")
+        ):
+            raise ValueError(
+                f"Unsupported quantization method {self.quantization!r} "
+                f"for {self.architecture}. RWKV-7 and RWKV-7S support 'fp8'."
+            )
 
     def _verify_cuda_graph(self) -> None:
         # CUDAGraph capture not supported for encoder-decoder models on ROCm
@@ -1450,7 +1467,7 @@ class ModelConfig:
 
     @property
     def is_quantized(self) -> bool:
-        return getattr(self.hf_config, "quantization_config", None) is not None
+        return self.quantization is not None
 
     def is_nvfp4_quantized(self) -> bool:
         return False

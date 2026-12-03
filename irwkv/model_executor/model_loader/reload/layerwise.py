@@ -73,6 +73,8 @@ def record_metadata_for_reloading(model: torch.nn.Module):
     Must be called before `initialize_layerwise_reload`.
     """
     for layer in model.modules():
+        if getattr(layer, "_load_weights_in_place", False):
+            continue
         info = get_layerwise_info(layer)
         info.restore_metadata = capture_layer_to_meta(layer)
         info.restore_device = torch.get_default_device()
@@ -94,6 +96,8 @@ def initialize_layerwise_reload(model: torch.nn.Module):
     4. Copy processed values back to original tensor storage
     """
     for layer in model.modules():
+        if getattr(layer, "_load_weights_in_place", False):
+            continue
         info = get_layerwise_info(layer)
 
         # Skip if the layer has already been initialized

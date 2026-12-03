@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from irwkv.config import IrwkvConfig
 from irwkv.distributed.parallel_state import get_pp_group
@@ -83,9 +84,16 @@ _FLASHRWKV2_APIS = (
     "setup_sampling_states",
 )
 
+_FLASHRWKV2_FP8_APIS = (
+    "infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen",
+    "infer_tmix_readout_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen",
+)
+
 
 @cache
-def _load_flashrwkv2() -> Any:
+def _load_flashrwkv2(fp8: bool = False) -> Any:
     try:
         import flashrwkv2
     except ImportError as error:
@@ -99,7 +107,8 @@ def _load_flashrwkv2() -> Any:
         raise RuntimeError(
             f"RWKV requires FlashRWKV2 {_FLASHRWKV2_VERSION}, got {version!r}"
         )
-    missing = [name for name in _FLASHRWKV2_APIS if not hasattr(flashrwkv2, name)]
+    required_apis = _FLASHRWKV2_APIS + (_FLASHRWKV2_FP8_APIS if fp8 else ())
+    missing = [name for name in required_apis if not hasattr(flashrwkv2, name)]
     if missing:
         raise RuntimeError(
             "FlashRWKV2 is missing required public APIs: " + ", ".join(missing)
@@ -162,6 +171,66 @@ def _lora_kwargs(layer: Any, prefix: str) -> dict[str, Any]:
         f"{prefix}lora_scale": layer.lora_scale,
         f"{prefix}use_nora": layer.use_nora,
     }
+
+
+def _register_fp8_weight(layer: nn.Module, name: str, shape: tuple[int, ...]) -> None:
+    layer.register_parameter(
+        name,
+        nn.Parameter(
+            torch.empty(shape, dtype=torch.float8_e4m3fn), requires_grad=False
+        ),
+    )
+    scale = torch.empty(shape[:-1], dtype=torch.float32)
+    scale.dummy_weight_value = 1.0
+    scale.weight_loader = _load_fp8_scale
+    layer.register_buffer(f"{name}_scale", scale)
+    # The checkpoint and runtime layouts agree. Keep the resident tensors while
+    # checkpoint data streams in, including in layerwise reload mode.
+    layer._load_weights_in_place = True
+
+
+def _load_fp8_scale(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    if loaded_weight.dtype != torch.float32:
+        raise ValueError(
+            f"FP8 checkpoint scale must be FP32, got {loaded_weight.dtype}"
+        )
+    if (
+        loaded_weight.ndim == param.ndim + 1
+        and 1 in loaded_weight.shape
+        and loaded_weight.numel() == param.numel()
+    ):
+        loaded_weight = loaded_weight.reshape(param.shape)
+    default_weight_loader(param, loaded_weight)
+
+
+def _quantize_fp8_rows(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    values = values.float()
+    scale = values.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-12) / 448.0
+    return (values / scale).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn), scale
+
+
+class RwkvFp8Linear(nn.Module):
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__()
+        _register_fp8_weight(self, "weight", (out_features, in_features))
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        num_tokens = inputs.shape[0]
+        if num_tokens <= 32:
+            out = F.linear(inputs, self.weight.to(torch.bfloat16))
+            return (out.float() * self.weight_scale).to(torch.bfloat16)
+
+        if num_tokens % 16:
+            inputs = F.pad(inputs, (0, 0, 0, -num_tokens % 16))
+        inputs_fp8, input_scale = _quantize_fp8_rows(inputs)
+        return torch._scaled_mm(
+            inputs_fp8,
+            self.weight.T,
+            scale_a=input_scale,
+            scale_b=self.weight_scale[None, :],
+            out_dtype=torch.bfloat16,
+            use_fast_accum=False,
+        )[:num_tokens]
 
 
 @triton.jit
@@ -511,7 +580,9 @@ class RwkvStateLayer(nn.Module, AttentionLayerBase):
 class RwkvAttention(nn.Module):
     v1_canonical: torch.Tensor
 
-    def __init__(self, config: Any, layer_idx: int, prefix: str) -> None:
+    def __init__(
+        self, config: Any, layer_idx: int, prefix: str, *, fp8: bool = False
+    ) -> None:
         super().__init__()
         channels = config.hidden_size
         dtype = torch.bfloat16
@@ -520,6 +591,7 @@ class RwkvAttention(nn.Module):
         self.hidden_size = channels
         self.head_size = config.head_size
         self.num_heads = config.num_attention_heads
+        self.fp8 = fp8
 
         for name in ("x_r", "x_w", "x_k", "x_v", "x_a", "x_g"):
             setattr(self, name, nn.Parameter(torch.empty(channels, dtype=dtype)))
@@ -557,36 +629,21 @@ class RwkvAttention(nn.Module):
             torch.empty(self.num_heads, self.head_size, dtype=dtype)
         )
 
-        self.r_proj = ReplicatedLinear(
-            channels,
-            channels,
-            bias=False,
-            params_dtype=dtype,
-            prefix=f"{prefix}.r_proj",
-        )
-        self.k_proj = ReplicatedLinear(
-            channels,
-            channels,
-            bias=False,
-            params_dtype=dtype,
-            prefix=f"{prefix}.k_proj",
-        )
-        self.v_proj = ReplicatedLinear(
-            channels,
-            channels,
-            bias=False,
-            params_dtype=dtype,
-            prefix=f"{prefix}.v_proj",
-        )
-        self.o_proj = ReplicatedLinear(
-            channels,
-            channels,
-            bias=False,
-            params_dtype=dtype,
-            prefix=f"{prefix}.o_proj",
-        )
         for name in ("r_proj", "k_proj", "v_proj", "o_proj"):
-            _add_lora(getattr(self, name), config, name, f"{prefix}.{name}")
+            proj_prefix = f"{prefix}.{name}"
+            proj = (
+                RwkvFp8Linear(channels, channels)
+                if fp8
+                else ReplicatedLinear(
+                    channels,
+                    channels,
+                    bias=False,
+                    params_dtype=dtype,
+                    prefix=proj_prefix,
+                )
+            )
+            _add_lora(proj, config, name, proj_prefix)
+            setattr(self, name, proj)
         self.g_norm = nn.GroupNorm(
             self.num_heads,
             channels,
@@ -634,6 +691,20 @@ class RwkvAttention(nn.Module):
             self.layer_zero_v1_runtime = self.w1.new_zeros((self.hidden_size, rank))
             self.layer_zero_v2_runtime = self.w1.new_zeros((rank, self.hidden_size))
 
+    def profile_forward(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.fp8:
+            receptance = self.r_proj(hidden_states)
+            key = self.k_proj(hidden_states)
+            value = self.v_proj(hidden_states)
+            return self.o_proj(receptance + key + value), value
+        receptance, _ = self.r_proj(hidden_states)
+        key, _ = self.k_proj(hidden_states)
+        value, _ = self.v_proj(hidden_states)
+        output, _ = self.o_proj(receptance + key + value)
+        return output, value
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -645,7 +716,7 @@ class RwkvAttention(nn.Module):
         metadata: RwkvAttentionMetadata,
         state_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        flashrwkv2 = _load_flashrwkv2()
+        flashrwkv2 = _load_flashrwkv2(self.fp8)
         ticket = metadata.validated_metadata
         residual, xr, xw, xk, xv, xa, xg = (
             flashrwkv2.infer_tmix_postnorm_tokenshift_forward_varlen(
@@ -676,8 +747,26 @@ class RwkvAttention(nn.Module):
             v1_runtime = self.v1
             v2_runtime = self.v2
 
+        prepare = flashrwkv2.infer_tmix_wkv_prepare_forward_varlen
+        readout = flashrwkv2.infer_tmix_readout_forward_varlen
+        scales = {}
+        output_args: tuple[torch.Tensor, ...] = (self.o_proj.weight,)
+        if self.fp8:
+            # Token capacity is fixed for each CUDA graph.
+            mode = "wfp8e4m3_abf16" if xr.shape[0] <= 32 else "wfp8e4m3_afp8e4m3"
+            prepare = getattr(
+                flashrwkv2, f"infer_tmix_wkv_prepare_{mode}_forward_varlen"
+            )
+            readout = getattr(flashrwkv2, f"infer_tmix_readout_{mode}_forward_varlen")
+            scales = {
+                "receptance_weight_scale": self.r_proj.weight_scale,
+                "key_weight_scale": self.k_proj.weight_scale,
+                "value_weight_scale": self.v_proj.weight_scale,
+            }
+            output_args = (self.o_proj.weight, self.o_proj.weight_scale)
+
         receptance, decay, key, value, recurrent_a, recurrent_b, gate, v_first = (
-            flashrwkv2.infer_tmix_wkv_prepare_forward_varlen(
+            prepare(
                 xr,
                 xw,
                 xk,
@@ -708,6 +797,7 @@ class RwkvAttention(nn.Module):
                 a2_runtime=self.a2,
                 g2_runtime=self.g2,
                 v2_runtime=v2_runtime,
+                **scales,
                 **_lora_kwargs(self.r_proj, "receptance_"),
                 **_lora_kwargs(self.k_proj, "key_"),
                 **_lora_kwargs(self.v_proj, "value_"),
@@ -735,7 +825,7 @@ class RwkvAttention(nn.Module):
             max_seqlen=metadata.max_seqlen,
             validated_metadata=ticket,
         )
-        output = flashrwkv2.infer_tmix_readout_forward_varlen(
+        output = readout(
             wkv_output.view(-1, self.hidden_size),
             receptance,
             key,
@@ -744,7 +834,7 @@ class RwkvAttention(nn.Module):
             self.g_norm.weight,
             self.g_norm.bias,
             gate,
-            self.o_proj.weight,
+            *output_args,
             **_lora_kwargs(self.o_proj, "output_"),
             head_size=self.head_size,
             batch_size=metadata.batch_size,
@@ -754,8 +844,9 @@ class RwkvAttention(nn.Module):
 
 
 class RwkvFeedForward(nn.Module):
-    def __init__(self, config: Any, prefix: str) -> None:
+    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
         super().__init__()
+        # Dense ChannelMix uses the fused BF16 provider in either mode.
         self.config = config
         self.x_k = nn.Parameter(torch.empty(config.hidden_size, dtype=torch.bfloat16))
         self.key = ReplicatedLinear(
@@ -815,11 +906,13 @@ class RwkvFeedForward(nn.Module):
 class RwkvDecoderLayer(nn.Module):
     feed_forward_cls = RwkvFeedForward
 
-    def __init__(self, config: Any, prefix: str) -> None:
+    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
         super().__init__()
         layer_idx = extract_layer_index(prefix)
-        self.linear_attn = RwkvAttention(config, layer_idx, f"{prefix}.linear_attn")
-        self.mlp = self.feed_forward_cls(config, f"{prefix}.mlp")
+        self.linear_attn = RwkvAttention(
+            config, layer_idx, f"{prefix}.linear_attn", fp8=fp8
+        )
+        self.mlp = self.feed_forward_cls(config, f"{prefix}.mlp", fp8=fp8)
         self.input_layernorm = nn.LayerNorm(
             config.hidden_size,
             eps=config.layer_norm_epsilon,
@@ -841,10 +934,7 @@ class RwkvDecoderLayer(nn.Module):
         state_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if metadata is None:
-            receptance, _ = self.linear_attn.r_proj(hidden_states)
-            key, _ = self.linear_attn.k_proj(hidden_states)
-            value, _ = self.linear_attn.v_proj(hidden_states)
-            hidden_states, _ = self.linear_attn.o_proj(receptance + key + value)
+            hidden_states, _ = self.linear_attn.profile_forward(hidden_states)
             channel, _ = self.mlp.key(hidden_states)
             return torch.relu(channel) @ self.mlp.value.weight, residual, v_first
 
@@ -881,6 +971,9 @@ class RwkvModel(nn.Module):
         _validate_config(config, self.architecture_version)
         self.config = config
         self._fold_embedding_norm = not irwkv_config.model_config.enable_prompt_embeds
+        fp8 = getattr(irwkv_config.model_config, "quantization", None) == "fp8"
+        if fp8:
+            _load_flashrwkv2(fp8)
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -906,7 +999,7 @@ class RwkvModel(nn.Module):
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix: self.decoder_layer_cls(config, prefix),
+            lambda prefix: self.decoder_layer_cls(config, prefix, fp8=fp8),
             prefix=maybe_prefix(prefix, "layers"),
         )
         state_prefix = maybe_prefix(prefix, f"layers.{self.start_layer}.rwkv_state")
@@ -1063,6 +1156,11 @@ class RwkvForCausalLM(
         )
         self._reload_names: set[str] = set()
         self._weights_processed = False
+        self._fp8_weight_scales = {
+            name: f"{name}_scale"
+            for name, param in self.named_parameters()
+            if param.dtype == torch.float8_e4m3fn
+        }
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1098,14 +1196,59 @@ class RwkvForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         from irwkv.model_executor.model_loader.reload import weight_update_active
 
-        loaded = AutoWeightsLoader(self).load_weights(
-            (name, tensor)
-            for name, tensor in weights
-            if not name.startswith(("mtp.", "autodeco."))
-        )
+        loaded: set[str] = set()
+
+        def checkpoint_weights():
+            for name, tensor in weights:
+                if name.startswith(("mtp.", "autodeco.")):
+                    continue
+                scale_name = self._fp8_weight_scales.get(name)
+                if scale_name is None or tensor.dtype == torch.float8_e4m3fn:
+                    yield name, tensor
+                    continue
+                self._load_fp8_weight(name, scale_name, tensor)
+                loaded.update((name, scale_name))
+
+        loaded.update(AutoWeightsLoader(self).load_weights(checkpoint_weights()))
         if weight_update_active():
             self._reload_names.update(loaded)
+        elif self._fp8_weight_scales:
+            self._verify_fp8_weight_pairs(loaded)
         return loaded
+
+    @torch.no_grad()
+    def _load_fp8_weight(
+        self, name: str, scale_name: str, tensor: torch.Tensor
+    ) -> None:
+        weight = self.get_parameter(name)
+        scale = self.get_buffer(scale_name)
+        if tensor.shape != weight.shape or tensor.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        ):
+            raise ValueError(
+                f"Invalid checkpoint tensor for {name}: {tensor.dtype}, "
+                f"shape {tuple(tensor.shape)}. Expected a BF16, FP16 or FP32 "
+                f"tensor of shape {tuple(weight.shape)}."
+            )
+        # Bound the conversion workspace for stacked expert weights.
+        rows = weight.shape[-1]
+        for source, target, scales in zip(
+            tensor.flatten(0, -2).split(1024),
+            weight.view(-1, rows).split(1024),
+            scale.view(-1).split(1024),
+            strict=True,
+        ):
+            quantized, row_scale = _quantize_fp8_rows(source.to(weight.device))
+            target.copy_(quantized)
+            scales.copy_(row_scale.squeeze(-1))
+
+    def _verify_fp8_weight_pairs(self, loaded: set[str]) -> None:
+        for weight, scale in self._fp8_weight_scales.items():
+            if (weight in loaded) != (scale in loaded):
+                missing = scale if weight in loaded else weight
+                raise ValueError(f"FP8 checkpoint update is missing {missing!r}")
 
     def get_checkpoint_optional_weights(self, loaded_weights: set[str]) -> set[str]:
         adapter_weights = {
@@ -1120,6 +1263,8 @@ class RwkvForCausalLM(
         embedding_name = "model.embed_tokens.weight"
         loaded = self._reload_names if self._weights_processed else None
         try:
+            if loaded is not None and self._fp8_weight_scales:
+                self._verify_fp8_weight_pairs(loaded)
             if loaded is not None and get_pp_group().is_first_rank:
                 norm_changed = any(
                     name.startswith("model.embedding_norm.") for name in loaded
