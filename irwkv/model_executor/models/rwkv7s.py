@@ -10,7 +10,9 @@ from torch import nn
 from irwkv.config import IrwkvConfig
 from irwkv.distributed import get_pp_group
 from irwkv.model_executor.layers.fused_moe import fused_moe
+from irwkv.model_executor.utils import set_weight_attrs
 from irwkv.sequence import IntermediateTensors
+from irwkv.utils.math_utils import round_up
 from irwkv.v1.attention.backends.rwkv_attn import (
     RwkvAttentionMetadata,
     get_rwkv_metadata,
@@ -24,9 +26,10 @@ from .rwkv import (
     RwkvModel,
     RwkvStateLayer,
     _load_flashrwkv2,
+    _load_quantized_scale,
     _register_fp8_weight,
 )
-from .utils import make_empty_intermediate_tensors_factory
+from .utils import extract_layer_index, make_empty_intermediate_tensors_factory
 
 
 class Rwkv7sStateLayer(RwkvStateLayer):
@@ -154,39 +157,102 @@ class Rwkv7sTopkRouter(nn.Module):
 
 
 class Rwkv7sExperts(nn.Module):
-    def __init__(self, config: Any, *, fp8: bool = False) -> None:
+    up_proj: nn.Parameter
+    down_proj: nn.Parameter
+
+    def __init__(self, config: Any, *, precision: str = "bf16") -> None:
         super().__init__()
         experts = config.num_experts
         hidden = config.hidden_size
         intermediate = config.moe_intermediate_size
-        self.fp8 = fp8
-        if fp8:
-            _register_fp8_weight(self, "up_proj", (experts, intermediate, hidden))
-            _register_fp8_weight(self, "down_proj", (experts, hidden, intermediate))
-        else:
-            self.up_proj = nn.Parameter(torch.empty(experts, intermediate, hidden))
-            self.down_proj = nn.Parameter(torch.empty(experts, hidden, intermediate))
+        self.precision = precision
+        for name, rows, cols in (
+            ("up_proj", intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        ):
+            if precision == "fp8":
+                _register_fp8_weight(self, name, (experts, rows, cols), per_expert=True)
+            elif precision == "nvfp4":
+                self.register_parameter(
+                    name,
+                    nn.Parameter(
+                        torch.empty(experts, rows, cols // 2, dtype=torch.uint8),
+                        requires_grad=False,
+                    ),
+                )
+                # FlashInfer stores block scales in complete 128x4 tiles.
+                scale = torch.empty(
+                    experts,
+                    round_up(rows, 128),
+                    round_up(cols // 16, 4),
+                    dtype=torch.float8_e4m3fn,
+                )
+                global_scale = torch.empty(experts, dtype=torch.float32)
+                for suffix, buffer in (
+                    ("_scale", scale),
+                    ("_global_scale", global_scale),
+                ):
+                    set_weight_attrs(
+                        buffer,
+                        {
+                            "weight_loader": _load_quantized_scale,
+                            "dummy_weight_value": 1.0,
+                        },
+                    )
+                    self.register_buffer(f"{name}{suffix}", buffer)
+                self._load_weights_in_place = True
+            else:
+                self.register_parameter(
+                    name,
+                    nn.Parameter(
+                        torch.empty(experts, rows, cols, dtype=torch.bfloat16)
+                    ),
+                )
 
-    def forward(self, hidden_states, topk_ids, topk_weights):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
         return fused_moe(
             hidden_states,
             self.up_proj,
             self.down_proj,
             topk_weights,
             topk_ids,
-            use_fp8_w8a8=self.fp8,
-            up_scale=self.up_proj_scale if self.fp8 else None,
-            down_scale=self.down_proj_scale if self.fp8 else None,
+            precision=self.precision,
+            up_scale=getattr(self, "up_proj_scale", None),
+            down_scale=getattr(self, "down_proj_scale", None),
+            up_global_scale=getattr(self, "up_proj_global_scale", None),
+            down_global_scale=getattr(self, "down_proj_global_scale", None),
         )
 
 
 class Rwkv7sFeedForward(nn.Module):
-    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
+    def __init__(
+        self, config: Any, prefix: str, *, quantization: str | None = None
+    ) -> None:
         super().__init__()
+        edge_layers = getattr(config, "low_precision_edge_layers", None)
+        if edge_layers is None:
+            checkpoint_quantization = getattr(config, "quantization_config", None) or {}
+            edge_layers = checkpoint_quantization.get("edge_layers", 1)
+        if type(edge_layers) is not int or edge_layers < 0:
+            raise ValueError(
+                "RWKV-7S low_precision_edge_layers must be a nonnegative integer."
+            )
+
+        fp8 = quantization in ("fp8", "nvfp4_mixed")
+        precision = "fp8" if fp8 else "bf16"
+        if quantization == "nvfp4_mixed":
+            layer_idx = extract_layer_index(prefix)
+            if edge_layers <= layer_idx < config.num_hidden_layers - edge_layers:
+                precision = "nvfp4"
         hidden, rank = config.hidden_size, config.deep_embed_dim
         self.x_k = nn.Parameter(torch.empty(hidden))
         self.gate = Rwkv7sTopkRouter(config)
-        self.experts = Rwkv7sExperts(config, fp8=fp8)
+        self.experts = Rwkv7sExperts(config, precision=precision)
         self.shared_experts = Rwkv7sMLP(
             hidden, config.shared_expert_intermediate_size, fp8=fp8
         )

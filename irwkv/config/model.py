@@ -181,7 +181,9 @@ class ModelConfig:
     - "float" is shorthand for FP32 precision.
     - "float32" for FP32 precision."""
     quantization: str | None = None
-    """Weight quantization method. RWKV-7 and RWKV-7S support `fp8`."""
+    """Weight quantization method. Defaults to the checkpoint method, or to
+    `fp8` for RWKV-7 and `nvfp4_mixed` for RWKV-7S. Use `none` or `bf16`
+    for BF16 inference from an unquantized checkpoint."""
     seed: int = 0
     """Random seed for reproducibility.
 
@@ -983,21 +985,38 @@ class ModelConfig:
 
     def _verify_quantization(self) -> None:
         checkpoint_config = self.model_arch_config.quantization_config
+        supported = {
+            "RwkvForCausalLM": ("fp8",),
+            "Rwkv7sForCausalLM": ("nvfp4_mixed", "fp8"),
+        }.get(self.architecture, ())
+        if self.quantization in ("none", "bf16"):
+            if checkpoint_config is not None:
+                raise ValueError(
+                    "Cannot disable quantization on a quantized checkpoint."
+                )
+            self.quantization = None
+            return
+
         if checkpoint_config is not None:
             method = checkpoint_config.get("quant_method")
-            if method != "fp8":
+            if method not in supported:
                 raise ValueError(
-                    f"Unsupported checkpoint quantization method: {method!r}"
+                    f"Unsupported checkpoint quantization method {method!r} "
+                    f"for {self.architecture}."
                 )
-            if self.quantization is None:
-                self.quantization = method
-        if self.quantization is not None and (
-            self.quantization != "fp8"
-            or self.architecture not in ("RwkvForCausalLM", "Rwkv7sForCausalLM")
-        ):
+        else:
+            method = supported[0] if supported else None
+        if self.quantization is None:
+            self.quantization = method
+        elif self.quantization not in supported:
             raise ValueError(
                 f"Unsupported quantization method {self.quantization!r} "
-                f"for {self.architecture}. RWKV-7 and RWKV-7S support 'fp8'."
+                f"for {self.architecture}."
+            )
+        elif checkpoint_config is not None and self.quantization != method:
+            raise ValueError(
+                f"Requested quantization {self.quantization!r} does not match "
+                f"checkpoint quantization {method!r}."
             )
 
     def _verify_cuda_graph(self) -> None:
@@ -1470,7 +1489,7 @@ class ModelConfig:
         return self.quantization is not None
 
     def is_nvfp4_quantized(self) -> bool:
-        return False
+        return self.quantization == "nvfp4_mixed"
 
 
 def get_served_model_name(model: str, served_model_name: str | list[str] | None):

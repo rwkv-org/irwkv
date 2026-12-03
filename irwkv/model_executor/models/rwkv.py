@@ -14,6 +14,10 @@ from torch.nn import functional as F
 from irwkv.config import IrwkvConfig
 from irwkv.distributed.parallel_state import get_pp_group
 from irwkv.model_executor.layers.attention_layer_base import AttentionLayerBase
+from irwkv.model_executor.layers.fused_moe import (
+    quantize_fp8_expert_weight,
+    quantize_nvfp4_expert_weight,
+)
 from irwkv.model_executor.layers.linear import ReplicatedLinear
 from irwkv.model_executor.layers.logits_processor import LogitsProcessor
 from irwkv.model_executor.layers.vocab_parallel_embedding import (
@@ -173,29 +177,32 @@ def _lora_kwargs(layer: Any, prefix: str) -> dict[str, Any]:
     }
 
 
-def _register_fp8_weight(layer: nn.Module, name: str, shape: tuple[int, ...]) -> None:
+def _register_fp8_weight(
+    layer: nn.Module, name: str, shape: tuple[int, ...], *, per_expert: bool = False
+) -> None:
     layer.register_parameter(
         name,
         nn.Parameter(
             torch.empty(shape, dtype=torch.float8_e4m3fn), requires_grad=False
         ),
     )
-    scale = torch.empty(shape[:-1], dtype=torch.float32)
+    scale = torch.empty(shape[:1] if per_expert else shape[:-1], dtype=torch.float32)
     scale.dummy_weight_value = 1.0
-    scale.weight_loader = _load_fp8_scale
+    scale.weight_loader = _load_quantized_scale
     layer.register_buffer(f"{name}_scale", scale)
     # The checkpoint and runtime layouts agree. Keep the resident tensors while
     # checkpoint data streams in, including in layerwise reload mode.
     layer._load_weights_in_place = True
 
 
-def _load_fp8_scale(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-    if loaded_weight.dtype != torch.float32:
+def _load_quantized_scale(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    if loaded_weight.dtype != param.dtype:
         raise ValueError(
-            f"FP8 checkpoint scale must be FP32, got {loaded_weight.dtype}"
+            f"Checkpoint scale must be {param.dtype}, got {loaded_weight.dtype}"
         )
     if (
-        loaded_weight.ndim == param.ndim + 1
+        param.dtype == torch.float32
+        and loaded_weight.ndim == param.ndim + 1
         and 1 in loaded_weight.shape
         and loaded_weight.numel() == param.numel()
     ):
@@ -844,7 +851,9 @@ class RwkvAttention(nn.Module):
 
 
 class RwkvFeedForward(nn.Module):
-    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
+    def __init__(
+        self, config: Any, prefix: str, *, quantization: str | None = None
+    ) -> None:
         super().__init__()
         # Dense ChannelMix uses the fused BF16 provider in either mode.
         self.config = config
@@ -906,13 +915,20 @@ class RwkvFeedForward(nn.Module):
 class RwkvDecoderLayer(nn.Module):
     feed_forward_cls = RwkvFeedForward
 
-    def __init__(self, config: Any, prefix: str, *, fp8: bool = False) -> None:
+    def __init__(
+        self, config: Any, prefix: str, *, quantization: str | None = None
+    ) -> None:
         super().__init__()
         layer_idx = extract_layer_index(prefix)
         self.linear_attn = RwkvAttention(
-            config, layer_idx, f"{prefix}.linear_attn", fp8=fp8
+            config,
+            layer_idx,
+            f"{prefix}.linear_attn",
+            fp8=quantization in ("fp8", "nvfp4_mixed"),
         )
-        self.mlp = self.feed_forward_cls(config, f"{prefix}.mlp", fp8=fp8)
+        self.mlp = self.feed_forward_cls(
+            config, f"{prefix}.mlp", quantization=quantization
+        )
         self.input_layernorm = nn.LayerNorm(
             config.hidden_size,
             eps=config.layer_norm_epsilon,
@@ -971,7 +987,8 @@ class RwkvModel(nn.Module):
         _validate_config(config, self.architecture_version)
         self.config = config
         self._fold_embedding_norm = not irwkv_config.model_config.enable_prompt_embeds
-        fp8 = getattr(irwkv_config.model_config, "quantization", None) == "fp8"
+        quantization = getattr(irwkv_config.model_config, "quantization", None)
+        fp8 = quantization in ("fp8", "nvfp4_mixed")
         if fp8:
             _load_flashrwkv2(fp8)
 
@@ -999,7 +1016,9 @@ class RwkvModel(nn.Module):
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix: self.decoder_layer_cls(config, prefix, fp8=fp8),
+            lambda prefix: self.decoder_layer_cls(
+                config, prefix, quantization=quantization
+            ),
             prefix=maybe_prefix(prefix, "layers"),
         )
         state_prefix = maybe_prefix(prefix, f"layers.{self.start_layer}.rwkv_state")
@@ -1156,10 +1175,15 @@ class RwkvForCausalLM(
         )
         self._reload_names: set[str] = set()
         self._weights_processed = False
-        self._fp8_weight_scales = {
-            name: f"{name}_scale"
+        self._quantized_weights = {
+            name: (
+                param.dtype,
+                (f"{name}_scale", f"{name}_global_scale")
+                if param.dtype == torch.uint8
+                else (f"{name}_scale",),
+            )
             for name, param in self.named_parameters()
-            if param.dtype == torch.float8_e4m3fn
+            if param.dtype in (torch.float8_e4m3fn, torch.uint8)
         }
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1202,27 +1226,31 @@ class RwkvForCausalLM(
             for name, tensor in weights:
                 if name.startswith(("mtp.", "autodeco.")):
                     continue
-                scale_name = self._fp8_weight_scales.get(name)
-                if scale_name is None or tensor.dtype == torch.float8_e4m3fn:
+                quantized = self._quantized_weights.get(name)
+                if quantized is None or tensor.dtype == quantized[0]:
                     yield name, tensor
                     continue
-                self._load_fp8_weight(name, scale_name, tensor)
-                loaded.update((name, scale_name))
+                _, scale_names = quantized
+                self._quantize_weight(name, scale_names, tensor)
+                loaded.update((name, *scale_names))
 
         loaded.update(AutoWeightsLoader(self).load_weights(checkpoint_weights()))
         if weight_update_active():
             self._reload_names.update(loaded)
-        elif self._fp8_weight_scales:
-            self._verify_fp8_weight_pairs(loaded)
+        else:
+            self._verify_quantized_weights(loaded)
         return loaded
 
     @torch.no_grad()
-    def _load_fp8_weight(
-        self, name: str, scale_name: str, tensor: torch.Tensor
+    def _quantize_weight(
+        self, name: str, scale_names: tuple[str, ...], tensor: torch.Tensor
     ) -> None:
         weight = self.get_parameter(name)
-        scale = self.get_buffer(scale_name)
-        if tensor.shape != weight.shape or tensor.dtype not in (
+        scale = self.get_buffer(scale_names[0])
+        shape = weight.shape
+        if weight.dtype == torch.uint8:
+            shape = torch.Size((*shape[:-1], 2 * shape[-1]))
+        if tensor.shape != shape or tensor.dtype not in (
             torch.bfloat16,
             torch.float16,
             torch.float32,
@@ -1230,25 +1258,37 @@ class RwkvForCausalLM(
             raise ValueError(
                 f"Invalid checkpoint tensor for {name}: {tensor.dtype}, "
                 f"shape {tuple(tensor.shape)}. Expected a BF16, FP16 or FP32 "
+                f"tensor of shape {tuple(shape)}, or a packed {weight.dtype} "
                 f"tensor of shape {tuple(weight.shape)}."
             )
-        # Bound the conversion workspace for stacked expert weights.
-        rows = weight.shape[-1]
+        if weight.dtype == torch.uint8:
+            quantize_nvfp4_expert_weight(
+                tensor, weight, scale, self.get_buffer(scale_names[1])
+            )
+            return
+        if weight.ndim == 3:
+            quantize_fp8_expert_weight(tensor, weight, scale)
+            return
+
         for source, target, scales in zip(
-            tensor.flatten(0, -2).split(1024),
-            weight.view(-1, rows).split(1024),
-            scale.view(-1).split(1024),
+            tensor.split(1024),
+            weight.split(1024),
+            scale.split(1024),
             strict=True,
         ):
             quantized, row_scale = _quantize_fp8_rows(source.to(weight.device))
             target.copy_(quantized)
             scales.copy_(row_scale.squeeze(-1))
 
-    def _verify_fp8_weight_pairs(self, loaded: set[str]) -> None:
-        for weight, scale in self._fp8_weight_scales.items():
-            if (weight in loaded) != (scale in loaded):
-                missing = scale if weight in loaded else weight
-                raise ValueError(f"FP8 checkpoint update is missing {missing!r}")
+    def _verify_quantized_weights(self, loaded: set[str]) -> None:
+        for weight, (_, scale_names) in self._quantized_weights.items():
+            names = (weight, *scale_names)
+            if any(name in loaded for name in names):
+                for name in names:
+                    if name not in loaded:
+                        raise ValueError(
+                            f"Quantized checkpoint update is missing {name!r}"
+                        )
 
     def get_checkpoint_optional_weights(self, loaded_weights: set[str]) -> set[str]:
         adapter_weights = {
@@ -1263,8 +1303,8 @@ class RwkvForCausalLM(
         embedding_name = "model.embed_tokens.weight"
         loaded = self._reload_names if self._weights_processed else None
         try:
-            if loaded is not None and self._fp8_weight_scales:
-                self._verify_fp8_weight_pairs(loaded)
+            if loaded is not None:
+                self._verify_quantized_weights(loaded)
             if loaded is not None and get_pp_group().is_first_rank:
                 norm_changed = any(
                     name.startswith("model.embedding_norm.") for name in loaded

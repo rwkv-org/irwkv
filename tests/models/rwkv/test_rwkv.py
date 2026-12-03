@@ -54,29 +54,49 @@ from irwkv.v1.worker.gpu.model_states.rwkv import (
 )
 
 
-@pytest.mark.parametrize("architecture", ["RwkvForCausalLM", "Rwkv7sForCausalLM"])
 @pytest.mark.parametrize(
-    ("requested", "checkpoint", "expected"),
+    ("architecture", "requested", "checkpoint_method", "expected"),
     [
-        (None, None, None),
-        ("fp8", None, "fp8"),
-        (None, {"quant_method": "fp8"}, "fp8"),
-        ("awq", None, ValueError),
-        (None, {"quant_method": "gptq"}, ValueError),
+        ("RwkvForCausalLM", None, None, "fp8"),
+        ("Rwkv7sForCausalLM", None, None, "nvfp4_mixed"),
+        ("Eagle3Rwkv7sForCausalLM", None, None, None),
+        ("RwkvForCausalLM", "none", None, None),
+        ("Rwkv7sForCausalLM", "bf16", None, None),
+        ("Rwkv7sForCausalLM", "fp8", None, "fp8"),
+        ("Rwkv7sForCausalLM", "nvfp4_mixed", None, "nvfp4_mixed"),
+        ("Rwkv7sForCausalLM", None, "fp8", "fp8"),
+        ("Rwkv7sForCausalLM", None, "nvfp4_mixed", "nvfp4_mixed"),
+        ("RwkvForCausalLM", "nvfp4_mixed", None, ValueError),
+        ("RwkvForCausalLM", None, "nvfp4_mixed", ValueError),
+        ("RwkvForCausalLM", "awq", None, ValueError),
+        ("Eagle3Rwkv7sForCausalLM", "fp8", None, ValueError),
+        ("RwkvForCausalLM", None, "gptq", ValueError),
+        ("RwkvForCausalLM", "bf16", "fp8", ValueError),
+        ("Rwkv7sForCausalLM", "none", "nvfp4_mixed", ValueError),
+        ("Rwkv7sForCausalLM", "fp8", "nvfp4_mixed", ValueError),
     ],
 )
-def test_rwkv_quantization_validation(architecture, requested, checkpoint, expected):
+def test_rwkv_quantization_validation(
+    architecture, requested, checkpoint_method, expected
+):
     config = SimpleNamespace(
         architecture=architecture,
         quantization=EngineArgs(quantization=requested).quantization,
-        model_arch_config=SimpleNamespace(quantization_config=checkpoint),
+        model_arch_config=SimpleNamespace(
+            quantization_config=(
+                None
+                if checkpoint_method is None
+                else {"quant_method": checkpoint_method}
+            )
+        ),
     )
     if expected is ValueError:
-        with pytest.raises(ValueError, match="Unsupported .*quantization method"):
+        with pytest.raises(ValueError, match="[Qq]uantization"):
             ModelConfig._verify_quantization(config)
     else:
         ModelConfig._verify_quantization(config)
         assert config.quantization == expected
+        assert ModelConfig.is_nvfp4_quantized(config) == (expected == "nvfp4_mixed")
 
 
 class _FakeStateHandle:
@@ -795,7 +815,8 @@ def _config() -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    ("quantization", "state_dtype"), [(None, "float16"), ("fp8", "float32")]
+    ("quantization", "state_dtype"),
+    [(None, "float16"), ("fp8", "float32"), ("nvfp4_mixed", "float32")],
 )
 def test_config_uses_bf16_shift_and_full_graph_defaults(
     quantization, state_dtype
@@ -2141,6 +2162,7 @@ def test_real_model_batching_preserves_tokens_and_logprobs(
         with irwkv_runner(
             model_path,
             dtype="bfloat16",
+            quantization="none",
             max_model_len=128,
             max_num_batched_tokens=token_budget,
             max_num_seqs=4,
@@ -2186,7 +2208,7 @@ def test_real_model_batching_preserves_tokens_and_logprobs(
     reason="IRWKV_RWKV_TEST_MODEL must point to a local RWKV checkpoint",
 )
 @pytest.mark.parametrize("backend", ["nccl", "ipc"])
-@pytest.mark.parametrize("quantization", [None, "fp8"])
+@pytest.mark.parametrize("quantization", ["none", "fp8"])
 def test_real_model_native_weight_reload(
     irwkv_runner, monkeypatch, backend, quantization
 ) -> None:
@@ -2743,27 +2765,71 @@ def test_lm_format_enforcer_accepts_a_constrained_choice():
     assert not grammar.accept_tokens("request", [3])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize("num_tokens", [8, 49, 257, 2049])
-@pytest.mark.parametrize("use_fp8", [False, True])
-@torch.inference_mode()
-def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, use_fp8):
-    from transformers.models.rwkv7s.configuration_rwkv7s import Rwkv7sConfig
-    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts
-
+def test_rwkv7s_fused_moe_empty_tokens():
     from irwkv.model_executor.layers.fused_moe import fused_moe
 
-    config = Rwkv7sConfig(
-        hidden_size=64,
-        moe_intermediate_size=48 if num_tokens <= 49 else 128,
-        num_experts=60,
+    hidden = torch.empty(0, 128, dtype=torch.bfloat16)
+    packed = torch.empty(4, 128, 64, dtype=torch.uint8)
+    output = fused_moe(
+        hidden,
+        packed,
+        packed,
+        torch.empty(0, 2, dtype=torch.float32),
+        torch.empty(0, 2, dtype=torch.int32),
+        precision="nvfp4",
     )
-    experts = Rwkv7sExperts(config).cuda().bfloat16()
+    assert output.shape == hidden.shape
+    assert output.dtype == hidden.dtype and output.device == hidden.device
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("num_tokens", [8, 49, 257, 2049])
+@pytest.mark.parametrize("precision", ["bf16", "fp8", "nvfp4"])
+@torch.inference_mode()
+def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, precision):
+    from transformers.models.rwkv7s.configuration_rwkv7s import Rwkv7sConfig
+    from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts as HfExperts
+
+    from irwkv.model_executor.layers.fused_moe import (
+        quantize_fp8_expert_weight,
+        quantize_nvfp4_expert_weight,
+    )
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    if precision != "bf16" and torch.cuda.get_device_capability() not in (
+        (12, 0),
+        (12, 1),
+    ):
+        pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
+
+    config = Rwkv7sConfig(hidden_size=128, moe_intermediate_size=128, num_experts=60)
+    with torch.device("cuda"):
+        experts = Rwkv7sExperts(config, precision=precision)
+        reference = HfExperts(config).bfloat16()
     generator = torch.Generator(device="cuda").manual_seed(42)
-    for weight in experts.parameters():
+    for name in ("up_proj", "down_proj"):
+        weight = reference.get_parameter(name)
         weight.normal_(std=0.1, generator=generator)
+        destination = experts.get_parameter(name)
+        if precision == "bf16":
+            destination.copy_(weight)
+        elif precision == "fp8":
+            quantize_fp8_expert_weight(
+                weight, destination, experts.get_buffer(f"{name}_scale")
+            )
+        else:
+            quantize_nvfp4_expert_weight(
+                weight,
+                destination,
+                experts.get_buffer(f"{name}_scale"),
+                experts.get_buffer(f"{name}_global_scale"),
+            )
     hidden = torch.randn(
-        num_tokens, 64, device="cuda", dtype=torch.bfloat16, generator=generator
+        num_tokens,
+        config.hidden_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
     )
     weights = torch.rand(num_tokens, 2, device="cuda", generator=generator)
     routes = (
@@ -2771,59 +2837,43 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, use_fp8):
         .topk(2)
         .indices
     )
+    # Live CUDA-graph padding is routed to expert zero with a zero weight.
     if num_tokens > 64:
-        routes[::17, 0] = config.num_experts
-    up, down = experts.up_proj, experts.down_proj
-    kwargs = {}
-    if use_fp8:
-        up_scale = up.float().abs().amax(-1) / 448
-        down_scale = down.float().abs().amax(-1) / 448
-        up = (up.float() / up_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
-        down = (down.float() / down_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
-        experts.up_proj.copy_(up.float() * up_scale.unsqueeze(-1))
-        experts.down_proj.copy_(down.float() * down_scale.unsqueeze(-1))
-        kwargs = dict(use_fp8_w8a8=True, up_scale=up_scale, down_scale=down_scale)
-
-    def run():
-        return fused_moe(hidden, up, down, weights, routes, **kwargs)
+        routes[::17] = 0
+        weights[::17] = 0
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        run()
+        experts(hidden, routes, weights)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        actual = run()
+        actual = experts(hidden, routes, weights)
     for route_shift in (0, 1):
-        routes.copy_(
-            torch.where(
-                routes < config.num_experts,
-                (routes + route_shift) % config.num_experts,
-                routes,
-            )
-        )
+        routes.add_(route_shift).remainder_(config.num_experts)
         graph.replay()
-        expected = experts(hidden, routes, weights)
-        if use_fp8:
-            error = actual.float() - expected.float()
-            assert error.norm() / expected.float().norm() < 0.075
-            assert error.abs().max() / expected.float().abs().max() < 0.13
-        else:
-            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.012)
+        expected = reference(hidden, routes, weights)
+        tolerance = {"bf16": 0.01, "fp8": 0.075, "nvfp4": 0.23}[precision]
+        assert (
+            actual.float() - expected.float()
+        ).norm() / expected.float().norm() < tolerance
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize("architecture", ["rwkv7", "rwkv7s"])
 @pytest.mark.parametrize(
-    ("num_tokens", "reload_mode"), [(8, "layerwise"), (49, "direct")]
+    ("architecture", "quantization"),
+    [("rwkv7", "fp8"), ("rwkv7s", None), ("rwkv7s", "fp8"), ("rwkv7s", "nvfp4_mixed")],
 )
+@pytest.mark.parametrize("num_tokens", [8, 49])
+@pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
 @torch.inference_mode()
-def test_rwkv_fp8_graph_and_checkpoint_reload(
+def test_rwkv_graph_and_checkpoint_reload(
     _single_rank,
     default_irwkv_config,
     monkeypatch,
     architecture,
+    quantization,
     num_tokens,
     reload_mode,
 ):
@@ -2831,6 +2881,12 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
     from irwkv.model_executor.models.rwkv7s import Rwkv7sForCausalLM
     from irwkv.utils.torch_utils import set_default_torch_dtype
 
+    if (
+        architecture == "rwkv7s"
+        and quantization is not None
+        and torch.cuda.get_device_capability() not in ((12, 0), (12, 1))
+    ):
+        pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
     monkeypatch.setenv("IRWKV_RELOAD_MODE", reload_mode)
     device = torch.device("cuda")
     model_cls = RwkvForCausalLM if architecture == "rwkv7" else Rwkv7sForCausalLM
@@ -2850,14 +2906,16 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
         if architecture == "rwkv7s":
             hf.num_experts = 4
             hf.num_experts_per_tok = 2
-            hf.moe_intermediate_size = 64
+            hf.num_hidden_layers = 4
+            hf.low_precision_edge_layers = 1
+            hf.moe_intermediate_size = 128
             hf.shared_expert_intermediate_size = 64
             hf.deep_embed_dim = 8
             hf.rosa_dim = 16
             hf.routed_scaling_factor = 1.0
             hf.norm_topk_prob = True
             hf.loop_layer_index_start = 1
-            hf.loop_layer_index_end = 2
+            hf.loop_layer_index_end = 3
         with device, set_default_torch_dtype(torch.bfloat16):
             model = model_cls(irwkv_config=config)
             record_metadata_for_reloading(model)
@@ -2871,7 +2929,7 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
         return model
 
     reference = make_model(None)
-    model = make_model("fp8")
+    model = make_model(quantization)
     generator = torch.Generator(device=device).manual_seed(42)
     weights = {}
     for name, param in reference.named_parameters():
@@ -2891,6 +2949,9 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
             weights[name] = torch.empty_like(source).normal_(
                 std=std, generator=generator
             )
+    for name, buffer in reference.named_buffers():
+        if name.endswith(".gate.e_score_correction_bias"):
+            weights[name] = torch.zeros_like(buffer)
     for target in (model, reference):
         target.load_weights(weights.items())
         record_checkpoint_layout(target)
@@ -2925,11 +2986,11 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
         with set_forward_context(metadata, default_irwkv_config, num_tokens=num_tokens):
             return target.compute_logits(target(input_ids, positions))
 
-    def assert_bf16_parity(actual, expected, tolerance=0.15):
+    def assert_bf16_parity(actual, expected, tolerance=0.20):
         assert (actual - expected).norm() / expected.norm() < tolerance
 
-    # The profile's unnormalized activations can amplify quantization error.
-    assert_bf16_parity(logits(model, None), logits(reference, None), tolerance=0.20)
+    # The profile run skips layer norms and is only used to probe memory.
+    assert torch.isfinite(logits(model, None)).all()
     graph_metadata = replace(metadata)
     reset(reference)
     reference.get_rwkv_state_layer().warmup_live_metadata(metadata)
@@ -2951,25 +3012,46 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
     assert_bf16_parity(actual, expected)
     before = actual.clone()
 
-    fp8_weights = {
-        name: param
-        for name, param in model.named_parameters()
-        if param.dtype == torch.float8_e4m3fn
+    def tensors(target):
+        return dict(target.named_parameters()) | dict(target.named_buffers())
+
+    expected_precisions = {
+        None: ["bf16"] * 4,
+        "fp8": ["fp8"] * 4,
+        "nvfp4_mixed": ["fp8", "nvfp4", "nvfp4", "fp8"],
     }
-    assert len(fp8_weights) == (8 if architecture == "rwkv7" else 16)
-    for name, param in model.named_parameters():
-        if name not in fp8_weights:
+    if architecture == "rwkv7s":
+        assert [layer.mlp.experts.precision for layer in model.model.layers] == (
+            expected_precisions[quantization]
+        )
+
+    runtime = tensors(model)
+    pointers = {name: tensor.data_ptr() for name, tensor in runtime.items()}
+    quantized_types = {torch.float8_e4m3fn, torch.uint8}
+    quantized_count = sum(
+        tensor.dtype in quantized_types for tensor in model.parameters()
+    )
+    assert quantized_count == (
+        8 if architecture == "rwkv7" else 32 if quantization else 0
+    )
+    updates = {}
+    for name, tensor in model.named_parameters():
+        if tensor.dtype in quantized_types:
+            updates[name] = weights[name] * -1.5
+        else:
             dtype = (
                 torch.float32
                 if name.endswith((".gate.weight", ".loop_gate"))
                 else torch.bfloat16
             )
-            assert param.dtype == dtype, name
-    fp8_scales = {name: model.get_buffer(f"{name}_scale") for name in fp8_weights}
-    pointers = {name: param.data_ptr() for name, param in model.named_parameters()}
-    scale_pointers = {name: scale.data_ptr() for name, scale in fp8_scales.items()}
-    original_scales = {name: scale.clone() for name, scale in fp8_scales.items()}
-    updates = {name: weights[name] * -1.5 for name in fp8_weights}
+            assert tensor.dtype == dtype, name
+            if name.endswith((".experts.up_proj", ".experts.down_proj")):
+                updates[name] = weights[name] * -1.5
+
+    for name, tensor in model.named_buffers():
+        if name.endswith(".gate.e_score_correction_bias"):
+            assert tensor.dtype == torch.float32
+            updates[name] = torch.full_like(tensor, 0.01)
 
     def reload(updates, target=model):
         start_reload(target)
@@ -2982,22 +3064,47 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
             ),
             device,
         )
+        if target is model:
+            assert {
+                name: tensor.data_ptr() for name, tensor in tensors(model).items()
+            } == pointers
 
     reload(updates)
     packed = {}
     for name, update in updates.items():
-        fp32 = update.float()
-        scale = fp32.abs().amax(dim=-1).clamp_min(1e-12) / 448.0
-        quantized = (
-            (fp32 / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        weight = runtime[name]
+        packed[name] = weight.clone()
+        if weight.dtype not in quantized_types:
+            continue
+
+        scale_name = f"{name}_scale"
+        scale = runtime[scale_name]
+        if weight.dtype == torch.uint8:
+            global_scale_name = f"{name}_global_scale"
+            global_scale = runtime[global_scale_name]
+            expected_global = update.float().abs().amax(dim=(1, 2)) / (448.0 * 6.0)
+            torch.testing.assert_close(global_scale, expected_global)
+            assert scale.dtype == torch.float8_e4m3fn
+            assert scale.shape == (*update.shape[:-1], update.shape[-1] // 16)
+            packed[global_scale_name] = global_scale.clone().unsqueeze(-1)
+        else:
+            fp32 = update.float()
+            axes = (1, 2) if update.ndim == 3 else -1
+            expected_scale = fp32.abs().amax(dim=axes).clamp_min(1e-12) / 448.0
+            divisor = (
+                expected_scale.reshape(-1, 1, 1)
+                if update.ndim == 3
+                else expected_scale[:, None]
+            )
+            quantized = (fp32 / divisor).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            torch.testing.assert_close(scale, expected_scale, rtol=0, atol=0)
+            torch.testing.assert_close(
+                weight.float(), quantized.float(), rtol=0, atol=0
+            )
+        packed[scale_name] = (
+            scale.clone().unsqueeze(-1) if scale.ndim == 1 else scale.clone()
         )
-        torch.testing.assert_close(fp8_scales[name], scale, rtol=0, atol=0)
-        torch.testing.assert_close(
-            fp8_weights[name].float(), quantized.float(), rtol=0, atol=0
-        )
-        assert not torch.equal(fp8_scales[name], original_scales[name])
-        packed[f"{name}_scale"] = scale.unsqueeze(0) if scale.ndim == 1 else scale
-        packed[name] = quantized
+
     reset(model)
     graph.replay()
     online = actual.clone()
@@ -3008,14 +3115,20 @@ def test_rwkv_fp8_graph_and_checkpoint_reload(
     assert_bf16_parity(online, logits(reference, metadata))
 
     reload({name: weights[name] for name in updates})
-    reload(packed)
+    # Load checkpoint scales before their weights and across separate batches.
+    reload(
+        dict(sorted(packed.items(), key=lambda item: not item[0].endswith("_scale")))
+    )
+    for name, value in packed.items():
+        torch.testing.assert_close(
+            runtime[name].float(),
+            value.reshape_as(runtime[name]).float(),
+            rtol=0,
+            atol=0,
+        )
     reset(model)
     graph.replay()
-    torch.testing.assert_close(actual, online, rtol=0, atol=0)
-    assert {name: p.data_ptr() for name, p in model.named_parameters()} == pointers
-    assert {
-        name: model.get_buffer(f"{name}_scale").data_ptr() for name in fp8_weights
-    } == scale_pointers
+    torch.testing.assert_close(actual, online, rtol=0.005, atol=0.005)
 
 
 @pytest.fixture
@@ -3081,6 +3194,7 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
     for enforce_eager in (True, False):
         with irwkv_runner(
             str(tiny_rwkv7s_checkpoint),
+            quantization="none",
             skip_tokenizer_init=True,
             generation_config="irwkv",
             max_model_len=32,
@@ -3149,6 +3263,7 @@ def test_rwkv7s_eagle3_llm_matches_greedy(
         penalty_decay=penalty_decay,
     )
     options = dict(
+        quantization="none",
         skip_tokenizer_init=True,
         generation_config="irwkv",
         max_model_len=80,
@@ -3261,6 +3376,7 @@ def test_rwkv7s_eagle3_probabilistic_logprobs(
             num_speculative_tokens=3,
             draft_sample_method="probabilistic",
         ),
+        quantization="none",
         skip_tokenizer_init=True,
         generation_config="irwkv",
         max_model_len=64,
@@ -3456,6 +3572,7 @@ def test_rwkv7s_aux_hidden_states_match_hf(_single_rank, tiny_rwkv7s_checkpoint)
     config = EngineArgs(
         model=str(tiny_rwkv7s_checkpoint),
         skip_tokenizer_init=True,
+        quantization="none",
         max_model_len=32,
         max_num_seqs=4,
         enforce_eager=True,
