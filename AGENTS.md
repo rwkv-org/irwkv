@@ -46,9 +46,6 @@ If work is duplicate/trivial busywork, **do not proceed**. Return a short explan
 ### Environment setup
 
 ```bash
-# Install `uv` if you don't have it already:
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
 # Always use `uv` for Python environment management:
 uv venv --python 3.12
 source .venv/bin/activate
@@ -75,13 +72,8 @@ configure and perform incremental builds.
 
 > Requires [Environment setup](#environment-setup) and [Installing dependencies](#installing-dependencies).
 
-```bash
-# Install test dependencies (use cuda.in on non-x86_64):
-uv pip install -r requirements/test/cuda.in
-
-# Run a specific test file:
-.venv/bin/python -m pytest tests/path/to/test_file.py -v
-```
+Install test dependencies from `requirements/test/cuda.in` and run tests with
+`.venv/bin/python -m pytest`.
 
 When adding tests:
 
@@ -105,18 +97,7 @@ For model-specific requirements, see
 
 ### Running linters
 
-> Requires [Environment setup](#environment-setup).
-
-```bash
-# Run all pre-commit hooks on staged files:
-pre-commit run
-
-# Run on all files:
-pre-commit run --all-files
-
-# Run a specific hook:
-pre-commit run ruff-check --all-files
-```
+Run the project's pre-commit hooks; see the [contributing guide](https://docs.vllm.ai/en/latest/contributing/).
 
 The line length limit for Python code is 88 characters. If you are not sure, use pre-commit to check.
 
@@ -130,14 +111,8 @@ Use [Google-style docstrings](https://google.github.io/styleguide/pyguide.html#3
 
 ### Commit messages
 
-Add attribution using commit trailers such as `Co-authored-by:` (other projects use `Assisted-by:` or `Generated-by:`):
-
-```text
-Your commit message here
-
-Co-authored-by: Agent Name Here
-Signed-off-by: Your Name <your.email@example.com>
-```
+Add attribution using `Co-authored-by:` and `Signed-off-by:` commit trailers
+(other projects use `Assisted-by:` or `Generated-by:`).
 
 ---
 
@@ -193,7 +168,7 @@ Use uv to manage the dedicated local and remote environment ./.venv. Using other
 
 ```bash
 ssh rwkv-sha-pro6000x8
-cd ~/Projects/MachineLearning/vllm-rwkv
+cd ~/Projects/MachineLearning/irwkv
 ```
 
 Use git to sync your changes instead of rsync.
