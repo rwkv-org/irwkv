@@ -536,15 +536,8 @@ class GPUModelRunner:
         self.reset_mm_cache()
 
     def reset_recurrent_state(self) -> None:
-        get_layer = getattr(self.model, "get_rwkv_state_layer", None)
-        if get_layer is not None:
-            layer = get_layer()
-            if hasattr(layer, "rosa_state"):
-                layer.rosa_state.lengths.zero_()
+        self.model_state.reset_recurrent_state()
         if self.speculator is not None:
-            num_accepted = getattr(self.model_state, "num_accepted_tokens_gpu", None)
-            if num_accepted is not None:
-                num_accepted.fill_(1)
             self.speculator.reset_state()
 
     def update_config(self, overrides: dict[str, Any]) -> None:

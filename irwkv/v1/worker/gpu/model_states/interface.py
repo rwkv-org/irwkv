@@ -133,6 +133,10 @@ class ModelState(ABC):
     def apply_staged_writes(self) -> None:
         return None
 
+    def reset_recurrent_state(self) -> None:
+        """Reset model-owned recurrent state in place."""
+        return None
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:

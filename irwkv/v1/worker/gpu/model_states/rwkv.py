@@ -566,6 +566,16 @@ class RwkvModelState(DefaultModelState):
             cudagraph_mode is not None and cudagraph_mode.has_full_cudagraphs()
         )
 
+    def reset_recurrent_state(self) -> None:
+        rosa_state = getattr(self._state_layer, "rosa_state", None)
+        if rosa_state is not None:
+            rosa_state.lengths.zero_()
+        if self._speculative:
+            self.num_accepted_tokens_gpu.fill_(1)
+            if self._align_mode:
+                self._state_block_columns_gpu.fill_(-1)
+                torch.arange(self.max_num_reqs + 1, out=self._align_cu)
+
     def custom_sampler(self, sampler: Any) -> Any:
         if self._speculative:
             return None
