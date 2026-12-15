@@ -3754,6 +3754,73 @@ def test_rwkv7s_zero_decay_preserves_rapid_sampling_presence_history():
         torch.testing.assert_close(actual.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="Requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_eagle3_reset_recurrent_state_restores_sleep_tensors_in_place(
+    device, monkeypatch
+):
+    from irwkv.v1.worker.gpu.model_runner import GPUModelRunner
+    from irwkv.v1.worker.gpu.spec_decode.eagle import speculator as eagle
+
+    device = torch.device(device)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=2, draft_sample_method="greedy"
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=3, max_num_batched_tokens=9),
+        model_config=SimpleNamespace(
+            max_model_len=16,
+            dtype=torch.bfloat16,
+            get_inputs_embeds_size=lambda: 1,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+        ),
+        cache_config=SimpleNamespace(mamba_cache_mode="align", mamba_block_size=16),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    state_layer = SimpleNamespace()
+    target = SimpleNamespace(get_rwkv_state_layer=lambda: state_layer)
+    draft = MagicMock(config=SimpleNamespace(hidden_size=1))
+    monkeypatch.setattr(eagle, "load_eagle_model", lambda *_: draft)
+
+    runner = object.__new__(GPUModelRunner)
+    runner.model = target
+    runner.speculator = eagle.EagleSpeculator(config, device, target)
+    runner.model_state = RwkvModelState(config, target, None, device)
+
+    tensors = (
+        (runner.speculator, "slots", [3, 4, 5]),
+        (runner.speculator, "dummy_slots", [3, 4, 5]),
+        (runner.speculator, "decode_cu", [0, 1, 2, 3]),
+        (runner.speculator, "decode_rows", [0, 1, 2]),
+        (runner.model_state, "num_accepted_tokens_gpu", [1, 1, 1]),
+        (runner.model_state, "_state_block_columns_gpu", [-1, -1, -1]),
+        (runner.model_state, "_align_cu", [0, 1, 2, 3]),
+    )
+    pointers = []
+    for owner, name, _ in tensors:
+        tensor = getattr(owner, name)
+        pointers.append(tensor.data_ptr())
+        tensor.zero_()
+
+    runner.reset_recurrent_state()
+
+    for (owner, name, values), pointer in zip(tensors, pointers, strict=True):
+        tensor = getattr(owner, name)
+        assert tensor.data_ptr() == pointer, name
+        assert tensor.tolist() == values, name
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_worker_sleep_level2_preserves_non_aliased_speculator_weights():
     from irwkv.v1.worker.gpu_worker import Worker
@@ -3769,6 +3836,12 @@ def test_worker_sleep_level2_preserves_non_aliased_speculator_weights():
 
     resets: list[bool] = []
     worker = object.__new__(Worker)
+    worker.irwkv_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    worker._sleep_mode_backend = MagicMock()
+    worker._sleep_saved_parameters = {}
+    worker._sleep_saved_buffers = {}
     worker._sleep_saved_speculator_tensors = {}
     worker.model_runner = SimpleNamespace(
         model=target,
@@ -3789,7 +3862,9 @@ def test_worker_sleep_level2_preserves_non_aliased_speculator_weights():
         spec_model.own_param.zero_()
         spec_model.d2t.zero_()
 
-    worker._restore_sleep_speculator_tensors()
+    worker.wake_up(tags=["kv_cache"])
+    assert not resets
+    worker.wake_up(tags=["weights"])
     assert spec_model.own_param.data_ptr() == own_ptr
     assert spec_model.d2t.data_ptr() == d2t_ptr
     assert torch.all(target.embed == 9.0)

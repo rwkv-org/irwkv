@@ -86,6 +86,10 @@ class EagleSpeculator:
 
     def reset_state(self) -> None:
         self.model.reset_state()
+        # Captured graphs and live metadata reference these buffers in place.
+        torch.arange(self.max_num_reqs, 2 * self.max_num_reqs, out=self.dummy_slots)
+        self.slots.copy_(self.dummy_slots)
+        torch.arange(self.max_num_reqs + 1, out=self.decode_cu)
         self.draft_tokens.zero_()
         if self.draft_logits is not None:
             self.draft_logits.zero_()
