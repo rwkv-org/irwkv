@@ -1,0 +1,39 @@
+[package]
+name = "irwkv-gateway"
+version.workspace = true
+edition.workspace = true
+description = "Streaming inference gateway for a LiteLLM control plane"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crypto_secretbox.workspace = true
+futures.workspace = true
+hex.workspace = true
+openssl = { workspace = true, features = ["vendored"] }
+prometheus-client.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+thiserror-ext.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-postgres.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+yaml_serde.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+
+[lints]
+workspace = true
