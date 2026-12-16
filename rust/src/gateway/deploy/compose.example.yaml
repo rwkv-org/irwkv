@@ -1,0 +1,28 @@
+# Linux host networking keeps PostgreSQL, LiteLLM and the gateway on loopback.
+# Use the existing LiteLLM image, database and credentials from the host.
+x-litellm: &litellm
+  network_mode: host
+  restart: unless-stopped
+  environment:
+    - DATABASE_URL
+    - LITELLM_MASTER_KEY
+    - LITELLM_SALT_KEY
+  volumes:
+    - /opt/litellm/config.yaml:/opt/litellm/config.yaml:ro
+
+services:
+  litellm-formal:
+    <<: *litellm
+    image: ${LITELLM_IMAGE:?Set the deployed LiteLLM v1.113.5 image}
+    command: ["--host", "127.0.0.1", "--port", "4000", "--config", "/opt/litellm/config.yaml"]
+
+  irwkv-gateway:
+    <<: *litellm
+    build:
+      context: ../../..
+      dockerfile: src/gateway/deploy/Dockerfile
+    depends_on:
+      - litellm-formal
+    stop_grace_period: 4h
+    ulimits:
+      nofile: 65536

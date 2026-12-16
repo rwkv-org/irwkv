@@ -1,0 +1,27 @@
+# Set ET_NETWORK_SECRET in the service environment on every peer.
+# Assign each node a distinct overlay address and replace the example peer.
+instance_name = "irwkv-gateway"
+ipv4 = "10.144.0.1/24"
+# Expose WebSocket only to a local reverse proxy.
+listeners = [
+    "udp://0.0.0.0:11010",
+    "tcp://0.0.0.0:11010",
+    "ws://127.0.0.1:18159/",
+]
+rpc_portal = "127.0.0.1:15888"
+
+[network_identity]
+network_name = "irwkv"
+
+[[peer]]
+uri = "udp://192.0.2.10:11010"
+
+[flags]
+enable_encryption = true
+# Restrict access to trusted peers and require direct P2P connections.
+private_mode = true
+p2p_only = true
+# Do not relay data for other peers. Keep the TUN interface for inference traffic.
+disable_relay_data = true
+no_tun = false
+multi_thread = true
