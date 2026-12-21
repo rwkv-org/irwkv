@@ -119,6 +119,7 @@ def _stream(
     [
         "There is no tool call here.",
         '```json\n{"name": "get_weather", "arguments": {}}\n```',
+        '```json\n[{"name":"get_weather","arguments":{}}]\n```',
         '```tool_call_example\n{"name":"get_weather","arguments":{}}\n```',
         "Checking. ```tool_call",
         "**Tool Call:** plain text " + _chatml_tool_call("get_weather", {}),
@@ -126,6 +127,10 @@ def _stream(
         '<tool_call>{"function":{"name":1,"arguments":{}}}</tool_call>',
         '<tool_call>{"function":{"name":"get_weather","arguments":[]}}</tool_call>',
         '<tool_call>{"function":{"name":"get_weather","arguments":"[]"}}</tool_call>',
+        "<tool_calls>[]</tool_calls>",
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"unknown","arguments":{}}]</tool_calls>'
+        + _chatml_tool_call("get_weather", {}),
         _tool_call("unknown", {"city": "Paris"}),
     ],
 )
@@ -152,6 +157,7 @@ def test_mixed_envelopes_only_scan_for_the_active_close(chunk_size: int) -> None
     text = (
         prefix
         + _chatml_tool_call("bash", {"command": command})
+        + f"\n<tool_calls>{wrapped}</tool_calls>"
         + f"\n```tool_call\n{flat_with_extra}\n```"
         + f"\n```tool_call{wrapped}```"
         + f'\n**Tool Call:**\t```json\n{{"function":{flat}}}\n```'
@@ -161,10 +167,11 @@ def test_mixed_envelopes_only_scan_for_the_active_close(chunk_size: int) -> None
     deltas = _stream(_parser(tools), text, request, chunk_size)
     assert result.content == "".join(delta.content or "" for delta in deltas) == prefix
     streamed = [call for delta in deltas for call in delta.tool_calls]
-    assert [call.index for call in streamed] == [0, 1, 2, 3]
+    assert [call.index for call in streamed] == [0, 1, 2, 3, 4]
     for calls in (result.tool_calls, streamed):
         assert [json.loads(call.function.arguments)["command"] for call in calls] == [
             command,
+            "ls",
             "ls",
             "ls",
             "ls",
@@ -197,17 +204,63 @@ def test_extracts_authoritative_fenced_json(tool_choice: Any, name: str) -> None
     assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Paris"}
 
 
-def test_named_choice_rejects_a_different_tool() -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        _tool_call("get_forecast", {"city": "Paris"}),
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"get_forecast","arguments":{}}]</tool_calls>',
+    ],
+)
+def test_named_choice_rejects_a_different_tool(text: str) -> None:
     tools = [_tool("get_weather"), _tool("get_forecast")]
     request = _request(
         tools,
         {"type": "function", "function": {"name": "get_weather"}},
+        parallel_tool_calls=False,
     )
-    text = _tool_call("get_forecast", {"city": "Paris"})
 
     result = _parser(tools).extract_tool_calls(text, request)
 
     assert (result.tools_called, result.tool_calls, result.content) == (False, [], text)
+    deltas = _stream(_parser(tools), text, request, 1)
+    assert "".join(delta.content or "" for delta in deltas) == text
+    assert not any(delta.tool_calls for delta in deltas)
+
+
+@pytest.mark.parametrize(("count", "parallel"), [(1, True), (2, True), (2, False)])
+def test_extracts_and_streams_tool_call_arrays(count: int, parallel: bool) -> None:
+    tools = [_tool("bash"), _tool("get_weather")]
+    request = _request(tools, parallel_tool_calls=parallel)
+    items = [
+        {
+            "id": "call_818f2cb8b03a4d38bccbbc4a",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":"ls -la"}'},
+        },
+        {"name": "get_weather", "arguments": {"city": "Paris"}},
+    ]
+    text = f"<tool_calls>\n{json.dumps(items[:count], indent=2)}\n</tool_calls>"
+    parser = _parser(tools)
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, 1)
+    assert result.content is None
+    assert len(deltas) == 1 and deltas[0].content is None
+    streamed = deltas[0].tool_calls
+    expected = [("bash", {"command": "ls -la"}), ("get_weather", {"city": "Paris"})]
+    expected = expected[:count] if parallel else expected[:1]
+    for calls in (result.tool_calls, streamed):
+        assert [
+            (call.function.name, json.loads(call.function.arguments)) for call in calls
+        ] == expected
+    assert [call.index for call in streamed] == list(range(len(expected)))
+    assert len({call.id for call in streamed if call.id}) == len(expected)
+    assert parser.streamed_args_for_tool == [
+        call.function.arguments for call in streamed
+    ]
+
+    chatml = _parser(tools, "rwkv7s")
+    assert chatml.extract_tool_calls(text, request).content == text
 
 
 def test_extracts_parallel_calls_and_json_string_arguments() -> None:
@@ -313,10 +366,12 @@ def test_stream_payloads_are_parsed_once(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     assert parser_cls is not None
     parser = parser_cls(FakeTokenizer(), tools=tools)
-    call_count = 64
+    fence_count = 64
     text = "\n".join(
-        _tool_call("get_weather", {"city": str(index)}) for index in range(call_count)
+        _tool_call("get_weather", {"city": str(index)}) for index in range(fence_count)
     )
+    item = '{"name":"get_weather","arguments":{}}'
+    text += f"\n<tool_calls>[{item},{item}]</tool_calls>"
     parse_payload = RwkvToolParser._parse_payload
     payload_parse_count = 0
 
@@ -340,8 +395,8 @@ def test_stream_payloads_are_parsed_once(monkeypatch: pytest.MonkeyPatch) -> Non
             deltas.append(delta)
 
     tool_calls = [call for delta in deltas for call in (delta.tool_calls or [])]
-    assert len(tool_calls) == call_count
-    assert payload_parse_count == call_count
+    assert [call.index for call in tool_calls] == list(range(fence_count + 2))
+    assert payload_parse_count == fence_count + 1
 
 
 @pytest.mark.parametrize("suffix", ["", "\n", "\n``"])
@@ -375,24 +430,34 @@ def test_stream_ignores_unclosed_fence_after_complete_json_payload(
     assert mixed_content == ""
 
 
-def test_stream_stops_after_first_complete_invalid_call() -> None:
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        _tool_call("unknown", {"city": "London"}),
+        "<tool_calls>[]</tool_calls>",
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"unknown","arguments":{}}]</tool_calls>',
+    ],
+)
+def test_stops_after_first_complete_invalid_call(invalid: str) -> None:
     tools = [_tool("get_weather")]
     request = _request(tools)
     parser = _parser(tools)
     text = "\n".join(
         [
             _tool_call("get_weather", {"city": "Paris"}),
-            _tool_call("unknown", {"city": "London"}),
+            invalid,
             _tool_call("get_weather", {"city": "Berlin"}),
         ]
     )
 
+    result = parser.extract_tool_calls(text, request)
     deltas = _stream(parser, text, request, 7)
-
-    tool_calls = [call for delta in deltas for call in (delta.tool_calls or [])]
-    assert len(tool_calls) == 1
-    assert tool_calls[0].function is not None
-    assert json.loads(tool_calls[0].function.arguments or "") == {"city": "Paris"}
+    assert result.content is None and not any(delta.content for delta in deltas)
+    streamed = [call for delta in deltas for call in delta.tool_calls]
+    for calls in (result.tool_calls, streamed):
+        assert len(calls) == 1
+        assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
 
 
 def test_honors_parallel_tool_calls_false() -> None:
@@ -477,12 +542,18 @@ def test_required_grammar_preserves_schema_refs_and_literal_names(
     assert tag is not None
     grammar = Grammar.from_structural_tag(tag)
     flat = {"name": tool.function.name, "arguments": {"city": "Paris"}}
-    wrapped = {"type": "function", "function": flat}
+    wrapped = {"id": "call_123", "type": "function", "function": flat}
     envelopes = [("<tool_call>", "</tool_call>")]
     if parser_name == "rwkv":
         envelopes.extend(
             [("**Tool Call:**\t```json\r\n", "```"), ("```tool_call", "```")]
         )
+        body = json.dumps(
+            [wrapped, {**flat, "arguments": {"city": "Berlin"}}], indent=2
+        )
+        array = f"<tool_calls>\r\n{body}\n</tool_calls>"
+        assert _is_grammar_accept_string(grammar, array)
+        assert not _is_grammar_accept_string(grammar, array.replace('"Berlin"', "1"))
     for begin, end in envelopes:
         for payload in (flat, wrapped, {"function": flat}):
             for body in (
@@ -516,6 +587,11 @@ def test_rwkv_required_grammar_handles_native_turn_stops(turn_stop: str) -> None
     )
 
     assert _is_grammar_accept_string(grammar, call + turn_stop)
+    array = (
+        '<tool_calls>[{"id":"call_1","type":"function","function":'
+        r'{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]</tool_calls>'
+    )
+    assert _is_grammar_accept_string(grammar, array + turn_stop)
     assert not _is_grammar_accept_string(
         grammar,
         "reasoning" + turn_stop,
@@ -724,6 +800,17 @@ def test_tool_choice_grammar(
     assert not _is_grammar_accept_string(grammar, _chatml_tool_call("get_weather", {}))
     assert _is_grammar_accept_string(grammar, other + stop) == isinstance(choice, str)
     if parser_name == "rwkv":
+        flat = '{"name":"get_weather","arguments":{"city":"Paris"}}'
+        wrapped = f'{{"id":"call_1","function":{flat}}}'
+        one = f"<tool_calls>[{wrapped}]</tool_calls>"
+        two = f"<tool_calls>[{wrapped},{flat}]</tool_calls>"
+        assert _is_grammar_accept_string(grammar, f"<tool_calls>{flat}</tool_calls>")
+        assert _is_grammar_accept_string(grammar, one + stop)
+        assert _is_grammar_accept_string(grammar, two + stop) == allow_second
+        assert not _is_grammar_accept_string(grammar, "<tool_calls>[]</tool_calls>")
+        assert not _is_grammar_accept_string(
+            grammar, f"<tool_calls>[{wrapped},null]</tool_calls>"
+        )
         fenced = (
             '```tool_call\n{"type":"function","function":'
             '{"name":"get_weather","arguments":{"city":"Paris"}}}\n```'

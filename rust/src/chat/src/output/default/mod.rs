@@ -419,12 +419,60 @@ mod tests {
             };
             assert_eq!(calls["type"], "triggered_tags");
             assert_eq!(calls["stop_after_first"], !parallel);
-            let markers = ["**Tool Call:**", "<tool_call>", "```tool_call"];
+            let markers = [
+                "**Tool Call:**",
+                "<tool_call>",
+                "<tool_calls>",
+                "```tool_call",
+            ];
             assert_eq!(calls["triggers"], serde_json::json!(markers));
             for (index, marker) in markers.iter().enumerate() {
                 assert_eq!(calls["tags"][index]["begin"], *marker);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rwkv_tool_call_array_respects_single_call_limit() {
+        use futures::{TryStreamExt as _, stream};
+        use irwkv_parser::tool::{RwkvToolParser, ToolParser as _};
+        use irwkv_parser::unified::CombinedParser;
+        use irwkv_text::output::{DecodedTextEvent, Finished};
+        use irwkv_text::{DecodedText, SampledDelta};
+
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+
+        let parser = CombinedParser::new(None, Some(RwkvToolParser::create(&[]).unwrap()));
+        let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+            decoded: DecodedText::unattributed(
+                r#"<tool_calls>[{"name":"first","arguments":{"x":1}},{"name":"second","arguments":{}}]</tool_calls>"#,
+            ),
+            sampled: SampledDelta::default(),
+            finished: Some(Box::new(Finished {
+                usage: irwkv_llm::TokenUsage::default(),
+                finish_reason: crate::FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                sampling_mask: None,
+            })),
+        })]);
+        let parsed = super::unified_event_stream(decoded, Box::new(parser));
+        let events = super::structured_chat_event_stream(parsed, false)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let [
+            ChatEvent::ToolCallStart { index: 0, .. },
+            ChatEvent::ToolCallArgumentsDelta { .. },
+            ChatEvent::ToolCallEnd { call, .. },
+            ChatEvent::Done { message, .. },
+        ] = events.as_slice()
+        else {
+            panic!("expected one streamed call: {events:?}");
+        };
+        assert_eq!(call.name, "first");
+        assert_eq!(call.arguments, r#"{"x":1}"#);
+        assert!(message.tool_calls().eq([call]));
     }
 
     #[test]

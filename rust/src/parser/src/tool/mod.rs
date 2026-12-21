@@ -232,6 +232,7 @@ const CHATML_ENVELOPE: RwkvToolEnvelope = RwkvToolEnvelope {
 };
 
 const TOOL_CALL_FENCE: &str = "```tool_call";
+const TOOL_CALLS_TAG: &str = "<tool_calls>";
 
 struct RwkvToolFormat {
     envelopes: &'static [RwkvToolEnvelope],
@@ -247,6 +248,11 @@ static RWKV_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
             close: "```",
         },
         CHATML_ENVELOPE,
+        RwkvToolEnvelope {
+            marker: TOOL_CALLS_TAG,
+            fence: None,
+            close: "</tool_calls>",
+        },
         RwkvToolEnvelope {
             marker: TOOL_CALL_FENCE,
             fence: None,
@@ -273,7 +279,7 @@ impl RwkvToolFormat {
             };
             if env.marker == TOOL_CALL_FENCE {
                 match rest.as_bytes().get(env.marker.len()) {
-                    Some(b' ' | b'\t' | b'\r' | b'\n' | b'{') => {}
+                    Some(b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'[') => {}
                     Some(_) => continue,
                     None => return (start, None),
                 }
@@ -304,6 +310,8 @@ impl StructuralTagBuilder for RwkvToolFormat {
             return Ok(StructuralTag::new(Format::any_text()));
         }
 
+        let single =
+            ctx.tool_choice == BuilderToolChoice::Forced || !ctx.options.parallel_tool_calls;
         let json_pattern = |pattern: &str| Format::regex(pattern.replace(' ', r"[ \t\r\n]*"));
         // Each argument schema needs its own root for local $ref resolution.
         let mut functions = ctx
@@ -328,7 +336,7 @@ impl StructuralTagBuilder for RwkvToolFormat {
             json_pattern(r" \} "),
         ]);
         let wrapped = Format::sequence(vec![
-            json_pattern(r#"\{ ("type" : "function" , )?"function" : "#),
+            json_pattern(r#"\{ ("id" : "[^"\\]*" , )?("type" : "function" , )?"function" : "#),
             function.clone(),
             json_pattern(r"\} "),
         ]);
@@ -342,9 +350,20 @@ impl StructuralTagBuilder for RwkvToolFormat {
                     Some(fence) => json_pattern(&format!(" {fence} ")),
                     None => json_pattern(" "),
                 };
+                let content = if env.marker == TOOL_CALLS_TAG {
+                    let mut array = vec![json_pattern(r"\[ "), payload.clone()];
+                    if !single {
+                        let tail = Format::sequence(vec![json_pattern(", "), payload.clone()]);
+                        array.push(Format::repeat(tail, 0, -1));
+                    }
+                    array.push(json_pattern(r"\] "));
+                    Format::or(vec![payload.clone(), Format::sequence(array)])
+                } else {
+                    payload.clone()
+                };
                 TagFormat::new(
                     env.marker,
-                    Format::sequence(vec![prefix, payload.clone()]),
+                    Format::sequence(vec![prefix, content]),
                     env.close,
                 )
             })
@@ -358,7 +377,6 @@ impl StructuralTagBuilder for RwkvToolFormat {
         };
         let format = match ctx.tool_choice {
             BuilderToolChoice::Auto => {
-                let single = !ctx.options.parallel_tool_calls;
                 let calls = Format::TriggeredTags(
                     TriggeredTagsFormat::new(&triggers, tags).with_stop_after_first(single),
                 );
@@ -368,17 +386,12 @@ impl StructuralTagBuilder for RwkvToolFormat {
                     calls
                 }
             }
-            choice => {
+            BuilderToolChoice::Required | BuilderToolChoice::Forced => {
                 let mut excluded = triggers;
                 excluded.extend_from_slice(self.turn_stops);
                 Format::sequence(vec![
                     Format::any_text_excluding(&excluded),
-                    Format::tags_with_separator(
-                        tags,
-                        "\n",
-                        true,
-                        choice == BuilderToolChoice::Forced || !ctx.options.parallel_tool_calls,
-                    ),
+                    Format::tags_with_separator(tags, "\n", true, single),
                     optional_turn_stop(),
                 ])
             }
@@ -411,8 +424,17 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
         &RWKV_TOOL_FORMAT
     };
 
-    fn parse_payload(&self, payload: &str) -> Option<(String, Value)> {
-        let value = serde_json::from_str::<Value>(payload).ok()?;
+    fn parse_payload(&self, payload: &str) -> Option<Vec<(String, Value)>> {
+        match serde_json::from_str::<Value>(payload).ok()? {
+            Value::Array(items) if !items.is_empty() => {
+                items.iter().map(|item| self.parse_call(item)).collect()
+            }
+            value @ Value::Object(_) => Some(vec![self.parse_call(&value)?]),
+            _ => None,
+        }
+    }
+
+    fn parse_call(&self, value: &Value) -> Option<(String, Value)> {
         let function = match (value.get("name"), value.get("function")) {
             (None, Some(function)) => {
                 if value.get("type").is_some_and(|kind| kind != "function") {
@@ -420,7 +442,7 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
                 }
                 function
             }
-            _ => &value,
+            _ => value,
         };
         let name = function.get("name")?.as_str()?;
         if !self.tool_names.is_empty() && !self.tool_names.contains(name) {
@@ -544,16 +566,18 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
             } else {
                 Cow::Owned(format!("{}{}", self.payload, &self.buffer[..call_end]))
             };
-            let Some((name, arguments)) = self.parse_payload(raw_payload.trim()) else {
+            let Some(calls) = self.parse_payload(raw_payload.trim()) else {
                 self.block_further_tool_calls(output);
                 break;
             };
-            output.push_call(ToolCallDelta {
-                tool_index: self.tool_index,
-                name: Some(name),
-                arguments: arguments.to_string(),
-            });
-            self.tool_index += 1;
+            for (name, arguments) in calls {
+                output.push_call(ToolCallDelta {
+                    tool_index: self.tool_index,
+                    name: Some(name),
+                    arguments: arguments.to_string(),
+                });
+                self.tool_index += 1;
+            }
             self.tool_prefix.clear();
             self.tool_call_end = None;
             self.payload.clear();
