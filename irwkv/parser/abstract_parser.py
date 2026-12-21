@@ -173,6 +173,14 @@ class Parser:
         )
 
     @property
+    def supports_early_stop(self) -> bool:
+        return False
+
+    @property
+    def should_stop(self) -> bool:
+        return False
+
+    @property
     def reasoning_parser(self) -> ReasoningParser | None:
         """The underlying reasoning parser, if any."""
         return self._reasoning_parser
@@ -346,6 +354,14 @@ class DelegatingParser(Parser):
     If either parser is None, the corresponding methods will return default
     values (no reasoning extraction, no tool calls).
     """
+
+    @property
+    def supports_early_stop(self) -> bool:
+        return self._tool_parser is not None and self._tool_parser.supports_early_stop
+
+    @property
+    def should_stop(self) -> bool:
+        return self._tool_parser is not None and self._tool_parser.should_stop
 
     def extract_reasoning(
         self,

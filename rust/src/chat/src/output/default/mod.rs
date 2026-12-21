@@ -113,11 +113,10 @@ impl DefaultChatOutputProcessor {
         } else {
             let tool_parsing_enabled = request.tool_parsing_enabled();
             let tool_parser = if tool_parsing_enabled {
-                Some(Self::resolve_tool_parser(
-                    request.tools(),
-                    model_id,
-                    tool_call_parser,
-                )?)
+                let mut parser =
+                    Self::resolve_tool_parser(request.tools(), model_id, tool_call_parser)?;
+                parser.configure_parallel_tool_calls(request.parallel_tool_calls());
+                Some(parser)
             } else {
                 None
             };
@@ -126,6 +125,9 @@ impl DefaultChatOutputProcessor {
             Box::new(CombinedParser::new(reasoning_parser, tool_parser)) as Box<dyn UnifiedParser>
         };
 
+        if request.tool_parsing_enabled() && parser.supports_early_stop() {
+            request.intermediate = true;
+        }
         if parser.preserve_special_tokens() {
             request.decode_options.skip_special_tokens = false;
         }

@@ -65,7 +65,7 @@ from irwkv.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
-from irwkv.sampling_params import SamplingParams
+from irwkv.sampling_params import RequestOutputKind, SamplingParams
 from irwkv.v1.metrics.stats import RequestStateStats
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
 
@@ -979,6 +979,51 @@ async def _make_full_metrics_response(
     )
     assert isinstance(response, ResponsesResponse)
     return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_responses_rwkv_stops_after_valid_tool_call(stream):
+    serving = _make_serving_instance(tool_parser="rwkv7s")
+    serving.engine_client.errored = False
+    serving.model_config.is_encoder_decoder = False
+    serving.online_renderer.validate_chat_template.return_value = None
+    serving.models.get_lora.return_value = None
+    serving.models.model_name.return_value = "test-model"
+    serving._render_resolved_response_inputs = AsyncMock(
+        return_value=SimpleNamespace(messages=[], engine_input=tokens_input([7, 8]))
+    )
+    request = ResponsesRequest(
+        input="hi",
+        tools=[{"type": "function", "name": "bash", "parameters": {}}],
+        stream=stream,
+        store=False,
+    )
+    closed = False
+
+    async def generate(prompt, params, *args, **kwargs):
+        nonlocal closed
+        assert params.output_kind == RequestOutputKind.DELTA
+        try:
+            yield _make_request_output(
+                '<tool_call>{"name":"bash","input":{}}</tool_call>', [10, 11]
+            )
+            yield _make_request_output("Q: OBSERVATION:", [12])
+            pytest.fail("read past the first observation")
+        except GeneratorExit:
+            closed = True
+            raise
+
+    serving.engine_client.generate.side_effect = generate
+    response = await serving.create_responses(request)
+    if stream:
+        events = [event async for event in response]
+        response = events[-1].response
+    assert closed
+    assert response.status == "completed"
+    assert response.usage.output_tokens == 3
+    assert len(response.output) == 1
+    assert response.output[0].name == "bash"
 
 
 @pytest.mark.asyncio

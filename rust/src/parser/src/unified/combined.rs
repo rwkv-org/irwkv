@@ -78,6 +78,14 @@ impl UnifiedParser for CombinedParser {
         Ok(())
     }
 
+    fn supports_early_stop(&self) -> bool {
+        self.tool.as_ref().is_some_and(|parser| parser.supports_early_stop())
+    }
+
+    fn should_stop(&self) -> bool {
+        self.tool.as_ref().is_some_and(|parser| parser.should_stop())
+    }
+
     fn preserve_special_tokens(&self) -> bool {
         self.reasoning.as_ref().is_some_and(|parser| parser.preserve_special_tokens())
             || self.tool.as_ref().is_some_and(|parser| parser.preserve_special_tokens())

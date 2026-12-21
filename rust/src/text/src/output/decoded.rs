@@ -79,6 +79,8 @@ pub struct Finished {
 /// visible or alongside decoded text attributed to earlier updates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SampledDelta {
+    /// Prompt tokens served from cache, including on locally stopped turns.
+    pub cached_token_count: usize,
     /// Token IDs produced by this engine update, after stop-string truncation.
     pub token_ids: Vec<u32>,
     /// Per-position logprobs aligned with `token_ids`, when requested.
@@ -319,6 +321,7 @@ pub async fn decoded_text_event_stream(
             y.yield_ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled: SampledDelta {
+                    cached_token_count,
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
                 },
@@ -342,6 +345,7 @@ pub async fn decoded_text_event_stream(
             y.yield_ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled: SampledDelta {
+                    cached_token_count,
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
                 },
@@ -518,6 +522,7 @@ mod tests {
                 attributions: attributions.into_iter().collect(),
             },
             sampled: SampledDelta {
+                cached_token_count: 0,
                 token_ids: sampled_token_ids,
                 logprobs: None,
             },

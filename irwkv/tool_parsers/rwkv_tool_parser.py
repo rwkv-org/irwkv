@@ -27,6 +27,7 @@ from irwkv.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from irwkv.tool_parsers.structural_tag_registry import (
     RWKV7S_TOOL_ENVELOPES,
     RWKV_TOOL_CALL_FENCE,
+    RWKV_TOOL_CALLS_TAG,
     RWKV_TOOL_ENVELOPES,
 )
 from irwkv.tool_parsers.utils import partial_tag_overlap
@@ -52,6 +53,7 @@ class RwkvToolParser(ToolParser):
     structural_tag_model = "rwkv"
     supports_required_and_named = False
     engine_based_streaming = True
+    supports_early_stop = True
     _envelopes = RWKV_TOOL_ENVELOPES
     _marker = _marker_pattern(_envelopes)
 
@@ -73,7 +75,12 @@ class RwkvToolParser(ToolParser):
         self._tool_call_end: str | None = None
         self._payload_parts: list[str] = []
         self._tool_parsing_blocked = False
+        self._should_stop = False
         self._finished = False
+
+    @property
+    def should_stop(self) -> bool:
+        return self._should_stop
 
     @staticmethod
     def _named_tool(request: ChatCompletionRequest) -> str | None:
@@ -105,14 +112,23 @@ class RwkvToolParser(ToolParser):
         return calls or None
 
     def _parse_call(self, parsed: Any, named_tool: str | None) -> dict[str, Any] | None:
-        if isinstance(parsed, dict) and "name" not in parsed and "function" in parsed:
+        if not isinstance(parsed, dict):
+            return None
+        function = parsed.get("function")
+        if (
+            "arguments" not in parsed
+            and "input" not in parsed
+            and isinstance(function, dict)
+        ):
             if parsed.get("type", "function") != "function":
                 return None
-            parsed = parsed["function"]
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
+            if "name" in parsed and parsed["name"] != function.get("name"):
+                return None
+            parsed = function
+        if not isinstance(parsed.get("name"), str):
             return None
 
-        arguments = parsed.get("arguments")
+        arguments = parsed.get("arguments", parsed.get("input"))
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
@@ -134,8 +150,8 @@ class RwkvToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> list[_ToolCallMatch]:
         matches: list[_ToolCallMatch] = []
-        cursor = 0
-        while marker := self._marker.search(text, cursor):
+        marker = self._marker.search(text)
+        while marker is not None:
             fence, close = self._envelopes[marker.group()]
             payload_start = marker.end()
             if fence:
@@ -156,7 +172,12 @@ class RwkvToolParser(ToolParser):
                 matches.append(_ToolCallMatch(marker.start(), payload))
                 if request.parallel_tool_calls is False:
                     return matches
+            if marker.group() == RWKV_TOOL_CALLS_TAG:
+                break
             cursor = call_end + len(close)
+            while cursor < len(text) and text[cursor].isspace():
+                cursor += 1
+            marker = self._marker.match(text, cursor)
         return matches
 
     def extract_tool_calls(
@@ -200,6 +221,7 @@ class RwkvToolParser(ToolParser):
 
     def _block_further_tool_calls(self, content_parts: list[str]) -> None:
         self._tool_parsing_blocked = True
+        self._should_stop = bool(self.prev_tool_call_arr)
         if content := self._flush_pending_tool_text():
             content_parts.append(content)
 
@@ -241,21 +263,30 @@ class RwkvToolParser(ToolParser):
 
         while self._buffer:
             if self._tool_call_end is None:
-                match = self._marker.search(self._buffer)
-                if match is None:
-                    overlap = max(
-                        partial_tag_overlap(self._buffer, marker)
-                        for marker in self._envelopes
-                    )
-                    end = len(self._buffer) - overlap
+                if self.prev_tool_call_arr:
+                    self._buffer = self._buffer.lstrip()
+                    if not self._buffer:
+                        break
+                    match = self._marker.match(self._buffer)
+                    if match is None:
+                        if not any(m.startswith(self._buffer) for m in self._envelopes):
+                            self._block_further_tool_calls(content_parts)
+                        break
                 else:
-                    end = match.start()
-                if end:
-                    if not self.prev_tool_call_arr:
+                    match = self._marker.search(self._buffer)
+                    if match is None:
+                        overlap = max(
+                            partial_tag_overlap(self._buffer, marker)
+                            for marker in self._envelopes
+                        )
+                        end = len(self._buffer) - overlap
+                    else:
+                        end = match.start()
+                    if end:
                         content_parts.append(self._buffer[:end])
-                    self._buffer = self._buffer[end:]
-                if match is None:
-                    break
+                        self._buffer = self._buffer[end:]
+                    if match is None:
+                        break
 
                 marker = match.group()
                 if self._buffer == RWKV_TOOL_CALL_FENCE:
@@ -317,14 +348,13 @@ class RwkvToolParser(ToolParser):
                         ),
                     )
                 )
+            if single or self._tool_prefix == RWKV_TOOL_CALLS_TAG:
+                self._block_further_tool_calls(content_parts)
+                break
             self._tool_prefix = ""
             self._payload_parts.clear()
             self._buffer = self._buffer[call_end + len(self._tool_call_end) :]
             self._tool_call_end = None
-            if single:
-                self._tool_parsing_blocked = True
-                self._buffer = ""
-                break
 
         content = "".join(content_parts) or None
         if content or tool_deltas:
