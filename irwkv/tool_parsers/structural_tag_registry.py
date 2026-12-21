@@ -24,6 +24,7 @@ from xgrammar.structural_tag import (
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
+    RegexFormat,
     SequenceFormat,
     TagFormat,
     TagsWithSeparatorFormat,
@@ -341,50 +342,88 @@ def get_function_parameters(function) -> dict[str, Any] | bool:
     return function.parameters if function.parameters is not None else True
 
 
+RWKV_TOOL_CALL_FENCE = "```tool_call"
+# Each opener maps to the required JSON fence (if any) and closing delimiter.
+RWKV7S_TOOL_ENVELOPES = {"<tool_call>": ("", "</tool_call>")}
+RWKV_TOOL_ENVELOPES = {
+    "**Tool Call:**": ("```json", "```"),
+    **RWKV7S_TOOL_ENVELOPES,
+    RWKV_TOOL_CALL_FENCE: ("", "```"),
+}
+
+
 def _get_rwkv_structural_tag(
     tools: list[FunctionToolParam],
     tool_choice: SimplifiedToolChoice,
     *,
-    marker: str,
-    fence: str,
-    end: str,
+    envelopes: dict[str, tuple[str, str]],
     turn_stops: tuple[str, ...],
 ) -> StructuralTag:
-    tags = [
-        TagFormat(
-            begin=(
-                f'{marker}\n{fence}{{"name": {json.dumps(tool.function.name)}, '
-                '"arguments": '
-            ),
-            content=JSONSchemaFormat(
-                json_schema=get_function_parameters(tool.function)
-            ),
-            end=end,
+    if tool_choice == "auto" and not tools:
+        return StructuralTag(format=AnyTextFormat())
+
+    def json_pattern(pattern: str) -> RegexFormat:
+        return RegexFormat(pattern=pattern.replace(" ", r"[ \t\r\n]*"))
+
+    # Each argument schema needs its own root for local $ref resolution.
+    functions = [
+        SequenceFormat(
+            elements=[
+                ConstStringFormat(
+                    value=json.dumps(tool.function.name, ensure_ascii=False)
+                ),
+                json_pattern(r' , "arguments" : '),
+                JSONSchemaFormat(json_schema=get_function_parameters(tool.function)),
+            ]
         )
         for tool in tools
+    ]
+    function = SequenceFormat(
+        elements=[
+            json_pattern(r'\{ "name" : '),
+            functions[0] if len(functions) == 1 else OrFormat(elements=functions),
+            json_pattern(r" \} "),
+        ]
+    )
+    wrapped = SequenceFormat(
+        elements=[
+            json_pattern(r'\{ ("type" : "function" , )?"function" : '),
+            function,
+            json_pattern(r"\} "),
+        ]
+    )
+    payload = OrFormat(elements=[function, wrapped])
+    tags = [
+        TagFormat(
+            begin=marker,
+            content=SequenceFormat(
+                elements=[
+                    json_pattern(f" {fence} " if fence else " "),
+                    payload,
+                ]
+            ),
+            end=close,
+        )
+        for marker, (fence, close) in envelopes.items()
     ]
     stops = [ConstStringFormat(value=stop) for stop in turn_stops]
     optional_turn_stop = OptionalFormat(
         content=stops[0] if len(stops) == 1 else OrFormat(elements=stops)
     )
     if tool_choice == "auto":
-        output = (
-            SequenceFormat(
-                elements=[
-                    TriggeredTagsFormat(
-                        triggers=[marker],
-                        tags=tags,
-                    ),
-                    optional_turn_stop,
-                ]
-            )
-            if tags
-            else AnyTextFormat()
+        output = SequenceFormat(
+            elements=[
+                TriggeredTagsFormat(
+                    triggers=list(envelopes),
+                    tags=tags,
+                ),
+                optional_turn_stop,
+            ]
         )
     else:
         output = SequenceFormat(
             elements=[
-                AnyTextFormat(excludes=[marker, *turn_stops]),
+                AnyTextFormat(excludes=[*envelopes, *turn_stops]),
                 TagsWithSeparatorFormat(
                     tags=tags,
                     separator="\n",
@@ -409,9 +448,7 @@ def get_rwkv_structural_tag(
     return _get_rwkv_structural_tag(
         tools,
         tool_choice,
-        marker="**Tool Call:**",
-        fence="```json\n",
-        end="}\n```",
+        envelopes=RWKV_TOOL_ENVELOPES,
         turn_stops=("✿", "\nUser:", "\n### User"),
     )
 
@@ -428,8 +465,6 @@ def get_rwkv7s_structural_tag(
     return _get_rwkv_structural_tag(
         tools,
         tool_choice,
-        marker="<tool_call>",
-        fence="",
-        end="}\n</tool_call>",
+        envelopes=RWKV7S_TOOL_ENVELOPES,
         turn_stops=("<|im_end|>",),
     )
