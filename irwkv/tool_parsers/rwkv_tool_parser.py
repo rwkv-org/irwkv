@@ -36,7 +36,7 @@ def _marker_pattern(markers: Iterable[str]) -> re.Pattern[str]:
     return re.compile(
         "|".join(
             re.escape(marker)
-            + (r"(?=[ \t\r\n{]|\Z)" if marker == RWKV_TOOL_CALL_FENCE else "")
+            + (r"(?=[ \t\r\n{\[]|\Z)" if marker == RWKV_TOOL_CALL_FENCE else "")
             for marker in markers
         )
     )
@@ -88,11 +88,23 @@ class RwkvToolParser(ToolParser):
         self,
         payload: str,
         request: ChatCompletionRequest,
-    ) -> dict[str, Any] | None:
+    ) -> list[dict[str, Any]] | None:
         try:
             parsed = json.loads(payload)
         except json.JSONDecodeError:
             return None
+
+        items = parsed if isinstance(parsed, list) else [parsed]
+        named_tool = self._named_tool(request)
+        calls = []
+        for item in items:
+            call = self._parse_call(item, named_tool)
+            if call is None:
+                return None
+            calls.append(call)
+        return calls or None
+
+    def _parse_call(self, parsed: Any, named_tool: str | None) -> dict[str, Any] | None:
         if isinstance(parsed, dict) and "name" not in parsed and "function" in parsed:
             if parsed.get("type", "function") != "function":
                 return None
@@ -112,7 +124,6 @@ class RwkvToolParser(ToolParser):
         name = parsed["name"]
         if self._allowed_tool_names and name not in self._allowed_tool_names:
             return None
-        named_tool = self._named_tool(request)
         if named_tool is not None and name != named_tool:
             return None
         return {"name": name, "arguments": arguments}
@@ -135,15 +146,16 @@ class RwkvToolParser(ToolParser):
             call_end = text.find(close, payload_start)
             if call_end == -1:
                 return matches
-            payload = self._parse_payload(
+            calls = self._parse_payload(
                 text[payload_start:call_end].strip(),
                 request,
             )
-            if payload is None:
+            if calls is None:
                 return matches
-            matches.append(_ToolCallMatch(marker.start(), payload))
-            if request.parallel_tool_calls is False:
-                return matches
+            for payload in calls:
+                matches.append(_ToolCallMatch(marker.start(), payload))
+                if request.parallel_tool_calls is False:
+                    return matches
             cursor = call_end + len(close)
         return matches
 
@@ -276,36 +288,40 @@ class RwkvToolParser(ToolParser):
                     self._buffer = self._buffer[payload_end:]
                 break
 
-            payload = self._parse_payload(
+            calls = self._parse_payload(
                 "".join((*self._payload_parts, self._buffer[:call_end])).strip(),
                 request,
             )
-            if payload is None:
+            if calls is None:
                 self._block_further_tool_calls(content_parts)
                 break
 
-            index = len(self.prev_tool_call_arr)
-            arguments = json.dumps(payload["arguments"], ensure_ascii=False)
-            self.prev_tool_call_arr.append(
-                {"name": payload["name"], "arguments": arguments}
-            )
-            self.streamed_args_for_tool.append(arguments)
-            tool_deltas.append(
-                DeltaToolCall(
-                    index=index,
-                    type="function",
-                    id=make_tool_call_id(),
-                    function=DeltaFunctionCall(
-                        name=payload["name"],
-                        arguments=arguments,
-                    ),
+            single = request.parallel_tool_calls is False
+            if single:
+                calls = calls[:1]
+            for payload in calls:
+                index = len(self.prev_tool_call_arr)
+                arguments = json.dumps(payload["arguments"], ensure_ascii=False)
+                self.prev_tool_call_arr.append(
+                    {"name": payload["name"], "arguments": arguments}
                 )
-            )
+                self.streamed_args_for_tool.append(arguments)
+                tool_deltas.append(
+                    DeltaToolCall(
+                        index=index,
+                        type="function",
+                        id=make_tool_call_id(),
+                        function=DeltaFunctionCall(
+                            name=payload["name"],
+                            arguments=arguments,
+                        ),
+                    )
+                )
             self._tool_prefix = ""
             self._payload_parts.clear()
             self._buffer = self._buffer[call_end + len(self._tool_call_end) :]
             self._tool_call_end = None
-            if request.parallel_tool_calls is False:
+            if single:
                 self._tool_parsing_blocked = True
                 self._buffer = ""
                 break

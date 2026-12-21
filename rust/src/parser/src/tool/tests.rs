@@ -99,6 +99,8 @@ fn rwkv_parser_reset_recovers_open_fence_and_payload() {
     let prefix = "Checking.\n";
     for partial in [
         "**Tool Call:**\n```json\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par",
+        "<tool_call",
+        "<tool_calls",
         "<tool_call>{\"function\":{}}</tool_",
         "```tool_call",
         "```tool_call\n{\"name\":\"add\"}\n``",
@@ -155,7 +157,8 @@ fn rwkv_parser_only_scans_for_the_active_close() {
     let prefix = format!("例\n```json\n{flat}\n```\n```tool_call_example\n{flat}\n```\n");
     let chatml = r#"<tool_call>{"name":"get_weather","arguments":{"city":"**Tool Call:** ```json"}}</tool_call>"#;
     let text = format!(
-        "{prefix}{chatml}\n```tool_call\n{flat_with_extra}\n```\n```tool_call{wrapped}```\n\
+        "{prefix}{chatml}\n<tool_calls>{flat}</tool_calls>\n\
+         ```tool_call\n{flat_with_extra}\n```\n```tool_call{wrapped}```\n\
          **Tool Call:**\t```json\n{{\"function\":{flat}}}\n```\n```tool_call"
     );
     let mut parser = RwkvToolParser::create(&test_tools()).unwrap();
@@ -165,6 +168,7 @@ fn rwkv_parser_only_scans_for_the_active_close() {
         expected.calls().iter().map(|call| call.arguments.as_str()).collect::<Vec<_>>(),
         [
             r#"{"city":"**Tool Call:** ```json"}"#,
+            r#"{"x":1}"#,
             r#"{"x":1}"#,
             r#"{"x":2}"#,
             r#"{"x":1}"#
@@ -178,11 +182,78 @@ fn rwkv_parser_only_scans_for_the_active_close() {
     }
 
     let mut chatml_only = Rwkv7sToolParser::create(&test_tools()).unwrap();
-    let fenced = format!("```tool_call\n{flat}\n```");
+    let fenced = format!("```tool_call\n{flat}\n```\n<tool_calls>[{flat}]</tool_calls>");
     assert_eq!(
         chatml_only.parse_complete(&fenced).unwrap().normal_text(),
         fenced
     );
+}
+
+#[test]
+fn rwkv_parser_expands_tool_call_arrays_in_order() {
+    use super::test_utils::{collect_stream, split_by_chars, test_tools};
+
+    let wrapped = r#"{
+        "id": "call_818f2cb8b03a4d38bccbbc4a",
+        "type": "function",
+        "function": {"name":"bash","arguments":"{\"command\":\"ls -la\"}"}
+    }"#;
+    let flat = r#"{"name":"add","arguments":{"x":1}}"#;
+    let text = format!(
+        "Checking. <tool_calls>\n[{wrapped}]\n</tool_calls>\n<tool_calls>[{flat},{wrapped}]</tool_calls>"
+    );
+    let mut tools = test_tools();
+    tools[0].name = "bash".into();
+    let mut parser = RwkvToolParser::create(&tools).unwrap();
+    let output = parser.parse_complete(&text).unwrap();
+    assert_eq!(output.normal_text(), "Checking. ");
+    assert_eq!(
+        output
+            .calls()
+            .iter()
+            .map(|call| (
+                call.tool_index,
+                call.name.as_deref(),
+                call.arguments.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, Some("bash"), r#"{"command":"ls -la"}"#),
+            (1, Some("add"), r#"{"x":1}"#),
+            (2, Some("bash"), r#"{"command":"ls -la"}"#),
+        ]
+    );
+    assert_eq!(
+        collect_stream(parser.as_mut(), &split_by_chars(&text, 1)),
+        output
+    );
+}
+
+#[test]
+fn rwkv_parser_rejects_the_entire_invalid_array() {
+    use super::test_utils::{collect_stream, split_by_chars, test_tools};
+
+    let mut parser = RwkvToolParser::create(&test_tools()).unwrap();
+    let item = r#"{"name":"add","arguments":{}}"#;
+    let unknown = r#"{"name":"unknown","arguments":{}}"#;
+    let valid = format!("<tool_call>{item}</tool_call>");
+    let prior = parser.parse_complete(&valid).unwrap();
+    for array in ["[]", &format!("[{item},{unknown}]")] {
+        let invalid = format!("<tool_calls>{array}</tool_calls>{valid}");
+        let output = parser.parse_complete(&invalid).unwrap();
+        assert_eq!(output.normal_text(), invalid);
+        assert!(output.calls().is_empty());
+        assert_eq!(
+            collect_stream(parser.as_mut(), &split_by_chars(&invalid, 1)),
+            output
+        );
+        let mixed = format!("{valid}{invalid}");
+        assert_eq!(parser.parse_complete(&mixed).unwrap(), prior);
+        assert_eq!(
+            collect_stream(parser.as_mut(), &split_by_chars(&mixed, 1)),
+            prior
+        );
+    }
 }
 
 #[test]
@@ -250,7 +321,12 @@ fn rwkv_visible_grammar_preserves_schemas_and_tool_choice() {
     for (parser, markers, stops) in [
         (
             RwkvToolParser::create(&tools).unwrap(),
-            &["**Tool Call:**", "<tool_call>", "```tool_call"][..],
+            &[
+                "**Tool Call:**",
+                "<tool_call>",
+                "<tool_calls>",
+                "```tool_call",
+            ][..],
             &["✿", "\nUser:", "\n### User"][..],
         ),
         (
@@ -289,11 +365,16 @@ fn rwkv_visible_grammar_preserves_schemas_and_tool_choice() {
             for (tag, marker) in calls.tags.iter().zip(markers) {
                 assert_eq!(tag.begin, (*marker).into());
                 let content = outline(&tag.content);
+                assert!(content.contains(r#""id""#));
                 assert!(content.contains(r#""function""#));
                 assert!(content.contains(r#"`"get.weather+*"`"#));
                 assert_eq!(content.contains(r#"`"add"`"#), !named);
                 let schema = "json({ city: city } where city = string)";
-                assert_eq!(content.matches(schema).count(), 2);
+                let plural = *marker == "<tool_calls>";
+                let repeated = plural && parallel && !named;
+                assert_eq!(content.contains("repeat 0.."), repeated);
+                let payloads = 1 + usize::from(plural) + usize::from(repeated);
+                assert_eq!(content.matches(schema).count(), 2 * payloads);
             }
         }
         let empty_auto = parser

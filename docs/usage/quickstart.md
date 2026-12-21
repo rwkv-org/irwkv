@@ -170,7 +170,7 @@ irwkv serve /path/to/rwkv-checkpoint \
   --tool-call-parser rwkv
 ```
 
-`--tool-call-parser rwkv` recognizes the template's `**Tool Call:**` followed by a `json` code fence and the two formats preferred by `rwkv7-g1n`, `<tool_call>...</tool_call>` and ```` ```tool_call ... ``` ````. Each accepts flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) or an OpenAI function wrapper (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`).
+`--tool-call-parser rwkv` recognizes the template's `**Tool Call:**` followed by a `json` code fence, `<tool_call>...</tool_call>`, and ```` ```tool_call ... ``` ````. The plural tag `<tool_calls>...</tool_calls>` accepts a single call object or a non-empty JSON array of calls. Each call can use flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) or an OpenAI function wrapper (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`).
 
 Supplying `tools` in a chat request automatically selects `tools_generation_config.json` regardless of `fake_cot_mode`. The RWKV tool parser supports both streaming and non-streaming requests with `auto`, `required`, or named tool choices.
 

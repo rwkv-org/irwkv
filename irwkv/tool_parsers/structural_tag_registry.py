@@ -25,6 +25,7 @@ from xgrammar.structural_tag import (
     OptionalFormat,
     OrFormat,
     RegexFormat,
+    RepeatFormat,
     SequenceFormat,
     TagFormat,
     TagsWithSeparatorFormat,
@@ -252,14 +253,16 @@ _TOOL_CALL_LIST_FORMATS = (
 def limit_to_single_tool_call(tag: StructuralTag) -> StructuralTag:
     """Stop every tool-call list in ``tag`` after its first call, in place.
 
-    Enforces ``parallel_tool_calls=false`` in the grammar. In every registered
-    tag, ``_TOOL_CALL_LIST_FORMATS`` repeat tool calls, never arguments.
+    Enforces ``parallel_tool_calls=false`` in the grammar. RWKV also uses
+    ``RepeatFormat`` for additional calls within a single JSON array.
     """
 
     def visit(node: Any) -> None:
         if isinstance(node, BaseModel):
             if isinstance(node, _TOOL_CALL_LIST_FORMATS):
                 node.stop_after_first = True
+            elif isinstance(node, RepeatFormat):
+                node.max = node.min
             for name in type(node).model_fields:
                 visit(getattr(node, name))
         elif isinstance(node, (list, tuple)):
@@ -343,11 +346,13 @@ def get_function_parameters(function) -> dict[str, Any] | bool:
 
 
 RWKV_TOOL_CALL_FENCE = "```tool_call"
+RWKV_TOOL_CALLS_TAG = "<tool_calls>"
 # Each opener maps to the required JSON fence (if any) and closing delimiter.
 RWKV7S_TOOL_ENVELOPES = {"<tool_call>": ("", "</tool_call>")}
 RWKV_TOOL_ENVELOPES = {
     "**Tool Call:**": ("```json", "```"),
     **RWKV7S_TOOL_ENVELOPES,
+    RWKV_TOOL_CALLS_TAG: ("", "</tool_calls>"),
     RWKV_TOOL_CALL_FENCE: ("", "```"),
 }
 
@@ -387,19 +392,35 @@ def _get_rwkv_structural_tag(
     )
     wrapped = SequenceFormat(
         elements=[
-            json_pattern(r'\{ ("type" : "function" , )?"function" : '),
+            json_pattern(
+                r'\{ ("id" : "[^"\\]*" , )?("type" : "function" , )?"function" : '
+            ),
             function,
             json_pattern(r"\} "),
         ]
     )
     payload = OrFormat(elements=[function, wrapped])
+    array = SequenceFormat(
+        elements=[
+            json_pattern(r"\[ "),
+            payload,
+            RepeatFormat(
+                min=0,
+                max=0 if tool_choice == "forced" else -1,
+                content=SequenceFormat(elements=[json_pattern(", "), payload]),
+            ),
+            json_pattern(r"\] "),
+        ]
+    )
     tags = [
         TagFormat(
             begin=marker,
             content=SequenceFormat(
                 elements=[
                     json_pattern(f" {fence} " if fence else " "),
-                    payload,
+                    OrFormat(elements=[payload, array])
+                    if marker == RWKV_TOOL_CALLS_TAG
+                    else payload,
                 ]
             ),
             end=close,
