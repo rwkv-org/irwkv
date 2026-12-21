@@ -124,6 +124,13 @@ def _stream(
         "Checking. ```tool_call",
         "**Tool Call:** plain text " + _chatml_tool_call("get_weather", {}),
         '**Tool Call:**\n```json\n{"name": "get_weather"}\n```',
+        '<tool_call>{"name":"other",'
+        '"function":{"name":"get_weather","arguments":{}}}</tool_call>',
+        '<tool_call>{"name":1,'
+        '"function":{"name":"get_weather","arguments":{}}}</tool_call>',
+        '<tool_call>{"name":"get_weather","arguments":null,"input":{}}</tool_call>',
+        '<tool_call>{"function":{"name":"get_weather",'
+        '"arguments":[],"input":{}}}</tool_call>',
         '<tool_call>{"function":{"name":1,"arguments":{}}}</tool_call>',
         '<tool_call>{"function":{"name":"get_weather","arguments":[]}}</tool_call>',
         '<tool_call>{"function":{"name":"get_weather","arguments":"[]"}}</tool_call>',
@@ -140,9 +147,68 @@ def test_non_tool_output_remains_content(text: str) -> None:
     result = _parser(tools).extract_tool_calls(text, request)
 
     assert (result.tools_called, result.tool_calls, result.content) == (False, [], text)
-    deltas = _stream(_parser(tools), text, request, 1)
+    parser = _parser(tools)
+    deltas = _stream(parser, text, request, 1)
     assert "".join(delta.content or "" for delta in deltas) == text
     assert not any(delta.tool_calls for delta in deltas)
+    assert not parser.should_stop
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("value", [{"command": "ls"}, '{"command":"ls"}'])
+def test_input_alias(wrapped: bool, value: dict | str) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools)
+    function = {"name": "bash", "input": value}
+    payload = {"function": function} if wrapped else function
+    text = f"<tool_call>{json.dumps(payload)}</tool_call>"
+    parser = _parser(tools)
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, 1)
+    for calls in (result.tool_calls, deltas[0].tool_calls):
+        assert json.loads(calls[0].function.arguments) == {"command": "ls"}
+
+
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+@pytest.mark.parametrize("chunk_size", [1, 10_000])
+@pytest.mark.parametrize(
+    "separator",
+    [
+        "Q: OBSERVATION:",
+        "### Tool Output",
+        "Human: <tool_response>",
+        "<tool_result>",
+        "prose",
+        "```tool_call_example",
+        "**Tool Call:** invalid fence",
+        "<tool_call>invalid</tool_call>",
+        _chatml_tool_call("unknown", {}),
+    ],
+)
+def test_stops_before_future_turns(
+    parser_name: str, chunk_size: int, separator: str
+) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools)
+    parser = _parser(tools, parser_name)
+    call = _chatml_tool_call("bash", {})
+    text = f"Checking.{call} \n\t{call}\n\n{separator}\n{call}"
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, chunk_size)
+    assert result.content == "".join(d.content or "" for d in deltas) == "Checking."
+    assert len(result.tool_calls) == sum(len(d.tool_calls) for d in deltas) == 2
+    assert parser.should_stop
+
+
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+@pytest.mark.parametrize("parallel", [True, False])
+def test_single_call_stop_at_close(parser_name: str, parallel: bool) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools, parallel_tool_calls=parallel)
+    parser = _parser(tools, parser_name)
+    assert parser.supports_early_stop
+    _stream(parser, _chatml_tool_call("bash", {}), request, 1)
+    assert parser.should_stop is not parallel
 
 
 @pytest.mark.parametrize("chunk_size", [1, 7, 10_000])
@@ -157,11 +223,11 @@ def test_mixed_envelopes_only_scan_for_the_active_close(chunk_size: int) -> None
     text = (
         prefix
         + _chatml_tool_call("bash", {"command": command})
-        + f"\n<tool_calls>{wrapped}</tool_calls>"
         + f"\n```tool_call\n{flat_with_extra}\n```"
         + f"\n```tool_call{wrapped}```"
         + f'\n**Tool Call:**\t```json\n{{"function":{flat}}}\n```'
-        + "\nQuestion: <tool_result>...\n```tool_call"
+        + f"\n<tool_calls>{wrapped}</tool_calls>"
+        + _chatml_tool_call("bash", {"command": "ignored"})
     )
     result = _parser(tools).extract_tool_calls(text, request)
     deltas = _stream(_parser(tools), text, request, chunk_size)
@@ -235,6 +301,7 @@ def test_extracts_and_streams_tool_call_arrays(count: int, parallel: bool) -> No
     items = [
         {
             "id": "call_818f2cb8b03a4d38bccbbc4a",
+            "name": "bash",
             "type": "function",
             "function": {"name": "bash", "arguments": '{"command":"ls -la"}'},
         },
@@ -245,6 +312,7 @@ def test_extracts_and_streams_tool_call_arrays(count: int, parallel: bool) -> No
     result = parser.extract_tool_calls(text, request)
     deltas = _stream(parser, text, request, 1)
     assert result.content is None
+    assert parser.should_stop
     assert len(deltas) == 1 and deltas[0].content is None
     streamed = deltas[0].tool_calls
     expected = [("bash", {"command": "ls -la"}), ("get_weather", {"city": "Paris"})]

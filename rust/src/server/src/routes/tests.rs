@@ -4906,6 +4906,67 @@ async fn named_tool_choice_uses_stop_finish_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn rwkv_tool_call_completes_without_an_engine_finish() {
+    let call = r#"<tool_call>{"name":"bash","input":{}}</tool_call>"#;
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("rwkv-rs/rwkv7")),
+            vec![(bytes_to_token_ids(call.as_bytes()), None)],
+        )
+        .await;
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": stream,
+            "parallel_tool_calls": false,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type":"function", "function":{"name":"bash","parameters":{"type":"object"}}}]
+        });
+        if stream {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let text = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        })
+        .await
+        .expect("should stop at the closing tag");
+        engine_task.finish().await;
+
+        let payloads = if stream {
+            sse_json_payloads(&text)
+        } else {
+            vec![serde_json::from_str(&text).unwrap()]
+        };
+        assert!(text.contains("\"name\":\"bash\""), "{text}");
+        let reasons: Vec<_> = payloads
+            .iter()
+            .filter_map(|p| p["choices"][0]["finish_reason"].as_str())
+            .collect();
+        assert_eq!(reasons, ["tool_calls"]);
+        let usage = &payloads.last().unwrap()["usage"];
+        assert_eq!(usage["completion_tokens"], call.len());
+        assert_eq!(
+            usage["total_tokens"],
+            usage["prompt_tokens"].as_u64().unwrap() + call.len() as u64
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn tool_call_sse_chunks_can_carry_logprobs() {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();

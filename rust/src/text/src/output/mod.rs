@@ -69,6 +69,7 @@ impl<T: TextOutputStream> T {
                             SampledDelta {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
+                                ..
                             },
                         finished,
                     } => {
@@ -149,6 +150,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("bc"),
                 sampled: SampledDelta {
+                    cached_token_count: 0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -237,6 +239,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("he"),
                 sampled: SampledDelta {
+                    cached_token_count: 0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -264,6 +267,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("llo"),
                 sampled: SampledDelta {
+                    cached_token_count: 0,
                     token_ids: vec![3, 4, 5],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![

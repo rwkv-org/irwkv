@@ -163,6 +163,19 @@ pub trait ToolParser: Send {
     where
         Self: Sized + 'static;
 
+    /// Whether the parser needs intermediate output to detect a complete turn.
+    fn supports_early_stop(&self) -> bool {
+        false
+    }
+
+    /// Whether the current turn is complete before the engine stops.
+    fn should_stop(&self) -> bool {
+        false
+    }
+
+    /// Configure the request's limit on parallel calls.
+    fn configure_parallel_tool_calls(&mut self, _parallel_tool_calls: bool) {}
+
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///
     /// Some model families emit tool-call sentinels as special tokens. Those
@@ -271,8 +284,11 @@ static RWKV7S_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
 
 impl RwkvToolFormat {
     /// Return the safe text length and the next confirmed opener, if any.
-    fn find_envelope(&self, text: &str) -> (usize, Option<&RwkvToolEnvelope>) {
+    fn find_envelope(&self, text: &str, after_call: bool) -> (usize, Option<&RwkvToolEnvelope>) {
         for (start, _) in text.char_indices() {
+            if after_call && start > 0 {
+                break;
+            }
             let rest = &text[start..];
             let Some(env) = self.envelopes.iter().find(|env| rest.starts_with(env.marker)) else {
                 continue;
@@ -415,6 +431,7 @@ pub struct RwkvJsonToolParser<const CHATML: bool> {
     tool_names: HashSet<String>,
     tool_index: usize,
     blocked: bool,
+    parallel_tool_calls: bool,
 }
 
 impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
@@ -435,20 +452,24 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
     }
 
     fn parse_call(&self, value: &Value) -> Option<(String, Value)> {
-        let function = match (value.get("name"), value.get("function")) {
-            (None, Some(function)) => {
-                if value.get("type").is_some_and(|kind| kind != "function") {
-                    return None;
-                }
-                function
+        let function = if value.get("arguments").is_none()
+            && value.get("input").is_none()
+            && let Some(function @ Value::Object(_)) = value.get("function")
+        {
+            if value.get("type").is_some_and(|kind| kind != "function")
+                || value.get("name").is_some_and(|name| Some(name) != function.get("name"))
+            {
+                return None;
             }
-            _ => value,
+            function
+        } else {
+            value
         };
         let name = function.get("name")?.as_str()?;
         if !self.tool_names.is_empty() && !self.tool_names.contains(name) {
             return None;
         }
-        let arguments = function.get("arguments")?;
+        let arguments = function.get("arguments").or_else(|| function.get("input"))?;
         let arguments = if let Some(text) = arguments.as_str() {
             serde_json::from_str::<Value>(text).ok()?
         } else {
@@ -460,23 +481,18 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
         Some((name.to_string(), arguments))
     }
 
-    fn take_pending_text(&mut self) -> String {
+    fn flush_pending_tool_text(&mut self) -> String {
         self.tool_call_end = None;
         let mut text = std::mem::take(&mut self.tool_prefix);
-        text.push_str(&self.payload);
+        if self.tool_index == 0 {
+            text.push_str(&self.payload);
+            text.push_str(&self.buffer);
+        } else {
+            text.clear();
+        }
         self.payload.clear();
-        text.push_str(&self.buffer);
         self.buffer.clear();
         text
-    }
-
-    fn flush_pending_tool_text(&mut self) -> String {
-        let pending = self.take_pending_text();
-        if self.tool_index == 0 {
-            pending
-        } else {
-            String::new()
-        }
     }
 
     fn block_further_tool_calls(&mut self, output: &mut ToolParserOutput) {
@@ -498,7 +514,20 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_index: 0,
             blocked: false,
+            parallel_tool_calls: true,
         }))
+    }
+
+    fn supports_early_stop(&self) -> bool {
+        true
+    }
+
+    fn should_stop(&self) -> bool {
+        self.blocked && self.tool_index > 0
+    }
+
+    fn configure_parallel_tool_calls(&mut self, parallel_tool_calls: bool) {
+        self.parallel_tool_calls = parallel_tool_calls;
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
@@ -521,11 +550,18 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
             let close = if let Some(close) = self.tool_call_end {
                 close
             } else {
-                let (end, envelope) = Self::FORMAT.find_envelope(&self.buffer);
+                let after_call = self.tool_index > 0;
+                if after_call {
+                    let whitespace = self.buffer.len() - self.buffer.trim_start().len();
+                    self.buffer.drain(..whitespace);
+                }
+                let (end, envelope) = Self::FORMAT.find_envelope(&self.buffer, after_call);
                 if end > 0 {
-                    if self.tool_index == 0 {
-                        output.push_text(&self.buffer[..end]);
+                    if after_call {
+                        self.block_further_tool_calls(output);
+                        break;
                     }
+                    output.push_text(&self.buffer[..end]);
                     self.buffer.drain(..end);
                 }
                 let Some(envelope) = envelope else {
@@ -577,6 +613,13 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
                     arguments: arguments.to_string(),
                 });
                 self.tool_index += 1;
+                if !self.parallel_tool_calls {
+                    break;
+                }
+            }
+            if !self.parallel_tool_calls || self.tool_prefix == TOOL_CALLS_TAG {
+                self.block_further_tool_calls(output);
+                break;
             }
             self.tool_prefix.clear();
             self.tool_call_end = None;
@@ -599,7 +642,7 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
     fn reset(&mut self) -> String {
         self.tool_index = 0;
         self.blocked = false;
-        self.take_pending_text()
+        self.flush_pending_tool_text()
     }
 }
 

@@ -67,6 +67,7 @@ fn rwkv_parser_flushes_malformed_call_immediately_and_blocks_later_calls() {
     for chunk in split_by_chars(invalid, 5) {
         parser.parse_into(chunk, &mut committed).unwrap();
     }
+    assert!(!parser.should_stop());
     assert_eq!(committed.normal_text(), invalid);
     assert!(committed.calls().is_empty());
 
@@ -85,10 +86,80 @@ fn rwkv_parser_flushes_malformed_call_immediately_and_blocks_later_calls() {
     for chunk in split_by_chars(&format!("{valid_first}{invalid}{trailing}"), 5) {
         mixed.parse_into(chunk, &mut mixed_out).unwrap();
     }
+    assert!(mixed.should_stop());
     mixed_out.append(mixed.finish().unwrap());
     assert_eq!(mixed_out.calls().len(), 1);
     assert_eq!(mixed_out.calls()[0].arguments, "{\"city\":\"Paris\"}");
     assert!(mixed_out.normal_text().is_empty());
+}
+
+#[test]
+fn rwkv_parser_accepts_flat_and_wrapped_input() {
+    let mut parser = RwkvToolParser::create(&[]).unwrap();
+    for input in [r#"{"x":1}"#, r#""{\"x\":1}""#] {
+        let flat = format!(r#"{{"name":"add","input":{input}}}"#);
+        let wrapped = format!(r#"{{"function":{flat}}}"#);
+        for payload in [flat, wrapped] {
+            let output =
+                parser.parse_complete(&format!("<tool_call>{payload}</tool_call>")).unwrap();
+            assert_eq!(output.calls()[0].arguments, r#"{"x":1}"#);
+        }
+    }
+}
+
+#[test]
+fn rwkv_parsers_stop_at_the_first_non_opener_after_parallel_calls() {
+    use super::test_utils::{split_by_chars, test_tools};
+
+    let call = r#"<tool_call>{"name":"add","arguments":{}}</tool_call>"#;
+    for mut parser in [
+        RwkvToolParser::create(&test_tools()).unwrap(),
+        Rwkv7sToolParser::create(&test_tools()).unwrap(),
+    ] {
+        assert!(parser.supports_early_stop());
+        for separator in [
+            "Q: OBSERVATION:",
+            "### Tool Output",
+            "Human: <tool_response>",
+            "<tool_result>",
+            "prose",
+            "```tool_call_example",
+            "**Tool Call:** invalid fence",
+            "<tool_call>invalid</tool_call>",
+        ] {
+            let text = format!("Checking.{call} \t\n{call}\n{separator}");
+            for size in [1, text.len()] {
+                let mut output = ToolParserOutput::default();
+                for chunk in split_by_chars(&text, size) {
+                    parser.parse_into(chunk, &mut output).unwrap();
+                }
+                assert!(parser.should_stop());
+                assert_eq!(output.normal_text(), "Checking.");
+                assert_eq!(output.calls().len(), 2);
+                assert!(parser.parse_chunk(call).unwrap().events.is_empty());
+                assert!(parser.finish().unwrap().events.is_empty());
+            }
+        }
+        assert_eq!(parser.parse_chunk(call).unwrap().calls().len(), 1);
+        assert!(!parser.should_stop());
+        parser.reset();
+        parser.configure_parallel_tool_calls(false);
+        assert_eq!(parser.parse_chunk(call).unwrap().calls().len(), 1);
+        assert!(parser.should_stop());
+    }
+}
+
+#[test]
+fn rwkv_parser_stops_at_batch_close() {
+    let item = r#"{"name":"add","arguments":{}}"#;
+    let batch = format!("<tool_calls>[{item},{item}]</tool_calls>");
+    for parallel in [true, false] {
+        let mut parser = RwkvToolParser::create(&[]).unwrap();
+        parser.configure_parallel_tool_calls(parallel);
+        let output = parser.parse_chunk(&batch).unwrap();
+        assert_eq!(output.calls().len(), if parallel { 2 } else { 1 });
+        assert!(parser.should_stop());
+    }
 }
 
 #[test]
@@ -157,9 +228,9 @@ fn rwkv_parser_only_scans_for_the_active_close() {
     let prefix = format!("例\n```json\n{flat}\n```\n```tool_call_example\n{flat}\n```\n");
     let chatml = r#"<tool_call>{"name":"get_weather","arguments":{"city":"**Tool Call:** ```json"}}</tool_call>"#;
     let text = format!(
-        "{prefix}{chatml}\n<tool_calls>{flat}</tool_calls>\n\
-         ```tool_call\n{flat_with_extra}\n```\n```tool_call{wrapped}```\n\
-         **Tool Call:**\t```json\n{{\"function\":{flat}}}\n```\n```tool_call"
+        "{prefix}{chatml}\n```tool_call\n{flat_with_extra}\n```\n```tool_call{wrapped}```\n\
+         **Tool Call:**\t```json\n{{\"function\":{flat}}}\n```\n\
+         <tool_calls>{flat}</tool_calls>\n{chatml}"
     );
     let mut parser = RwkvToolParser::create(&test_tools()).unwrap();
     let expected = parser.parse_complete(&text).unwrap();
@@ -169,8 +240,8 @@ fn rwkv_parser_only_scans_for_the_active_close() {
         [
             r#"{"city":"**Tool Call:** ```json"}"#,
             r#"{"x":1}"#,
-            r#"{"x":1}"#,
             r#"{"x":2}"#,
+            r#"{"x":1}"#,
             r#"{"x":1}"#
         ]
     );
@@ -195,12 +266,13 @@ fn rwkv_parser_expands_tool_call_arrays_in_order() {
 
     let wrapped = r#"{
         "id": "call_818f2cb8b03a4d38bccbbc4a",
+        "name": "bash",
         "type": "function",
         "function": {"name":"bash","arguments":"{\"command\":\"ls -la\"}"}
     }"#;
     let flat = r#"{"name":"add","arguments":{"x":1}}"#;
     let text = format!(
-        "Checking. <tool_calls>\n[{wrapped}]\n</tool_calls>\n<tool_calls>[{flat},{wrapped}]</tool_calls>"
+        "Checking. <tool_calls>\n[{wrapped},{flat},{wrapped}]\n</tool_calls>\n<tool_calls>[{flat}]</tool_calls>"
     );
     let mut tools = test_tools();
     tools[0].name = "bash".into();
@@ -271,6 +343,10 @@ fn rwkv_parsers_recover_invalid_or_unclosed_calls() {
             r#"{"name":"unknown","arguments":{}}"#,
             r#"{"type":"other","function":{"name":"add","arguments":{}}}"#,
             r#"{"function":{"name":"add"}}"#,
+            r#"{"name":"other","function":{"name":"add","arguments":{}}}"#,
+            r#"{"name":1,"function":{"name":"add","arguments":{}}}"#,
+            r#"{"name":"add","arguments":null,"input":{}}"#,
+            r#"{"function":{"name":"add","arguments":[],"input":{}}}"#,
             r#"{"function":{"name":1,"arguments":{}}}"#,
             r#"{"function":{"name":"add","arguments":[]}}"#,
             r#"{"function":{"name":"add","arguments":"[]"}}"#,

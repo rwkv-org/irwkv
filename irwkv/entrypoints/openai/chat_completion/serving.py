@@ -52,6 +52,8 @@ from irwkv.entrypoints.serve.utils.api_utils import get_max_tokens, should_inclu
 from irwkv.entrypoints.serve.utils.request_logger import RequestLogger
 from irwkv.entrypoints.serve.utils.tool_calls_utils import (
     maybe_filter_parallel_tool_calls,
+    parse_output_delta,
+    should_use_parser_early_stop,
 )
 from irwkv.exceptions import GenerationError
 from irwkv.inputs import EngineInput, MultiModalPlaceholders
@@ -61,7 +63,7 @@ from irwkv.outputs import RequestOutput
 from irwkv.parser import ParserManager
 from irwkv.parser.abstract_parser import Parser
 from irwkv.renderers.online_renderer import OnlineRenderer
-from irwkv.sampling_params import BeamSearchParams, SamplingParams
+from irwkv.sampling_params import BeamSearchParams, RequestOutputKind, SamplingParams
 from irwkv.tokenizers import TokenizerLike
 from irwkv.utils.collection_utils import as_list
 
@@ -361,6 +363,10 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     request_sampling_defaults,
                 )
+                if not request.stream and should_use_parser_early_stop(
+                    request, parser, self.enable_auto_tools
+                ):
+                    sampling_params.output_kind = RequestOutputKind.DELTA
 
             self._log_inputs(
                 sub_request_id,
@@ -517,12 +523,19 @@ class OpenAIServingChat(GenerateBaseServing):
             stream_options, self.enable_force_include_usage
         )
 
+        early_stop = should_use_parser_early_stop(
+            request, parsers[0], self.enable_auto_tools
+        )
+        close = getattr(result_generator, "aclose", None) if early_stop else None
+        stop_generation = False
+        prompt_token_ids = None
         last_res: RequestOutput | None = None
         try:
             async for res in result_generator:
                 last_res = res
                 if res.prompt_token_ids is not None:
-                    num_prompt_tokens = len(res.prompt_token_ids)
+                    prompt_token_ids = res.prompt_token_ids
+                    num_prompt_tokens = len(prompt_token_ids)
                     if res.encoder_prompt_token_ids is not None:
                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
 
@@ -659,12 +672,12 @@ class OpenAIServingChat(GenerateBaseServing):
                     delta_message: DeltaMessage | None
 
                     if parser is not None:
-                        delta_message = parser.parse_delta(
-                            delta_text=delta_text,
-                            delta_token_ids=as_list(output.token_ids),
-                            request=request,
-                            prompt_token_ids=res.prompt_token_ids,
-                            finished=output.finish_reason is not None,
+                        delta_message = parse_output_delta(
+                            parser,
+                            request,
+                            output,
+                            prompt_token_ids,
+                            early_stop=early_stop,
                         )
                         if delta_message is not None and delta_message.tool_calls:
                             tools_streamed[i] = True
@@ -777,6 +790,12 @@ class OpenAIServingChat(GenerateBaseServing):
                         )
 
                         finish_reason_sent[i] = True
+                        stop_generation = (
+                            early_stop and not res.finished and all(finish_reason_sent)
+                        )
+                        if stop_generation and close is not None:
+                            await close()
+                            close = None
 
                     choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
                     chunk = ChatCompletionStreamResponse(
@@ -815,6 +834,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {data}\n\n"
+
+                if stop_generation:
+                    break
 
             if self._include_reasoning_tokens_details and not include_continuous_usage:
                 for i, parser in enumerate(parsers):
@@ -908,8 +930,64 @@ class OpenAIServingChat(GenerateBaseServing):
             logger.exception("Error in chat completion stream generator.")
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
+        finally:
+            if close is not None:
+                await close()
         # Send the final done message after all response.n are finished
         yield "data: [DONE]\n\n"
+
+    async def _collect_chat_deltas(
+        self,
+        request: ChatCompletionRequest,
+        result_generator: AsyncIterator[RequestOutput],
+        tokenizer: TokenizerLike,
+    ) -> RequestOutput | None:
+        """Collect DELTA outputs up to each choice's first terminal update."""
+        kwargs = self._effective_chat_template_kwargs(request)
+        parsers = [
+            self._make_parser(request, tokenizer, kwargs) for _ in range(request.n or 1)
+        ]
+        finished = [False] * len(parsers)
+        result = None
+        try:
+            async for res in result_generator:
+                prompt_ids = result.prompt_token_ids if result else res.prompt_token_ids
+                res.outputs = [
+                    o
+                    for o in res.outputs
+                    if not finished[o.index] and (o.text or o.token_ids or o.finished())
+                ]
+                for output in res.outputs:
+                    i = output.index
+                    if not output.finished():
+                        parse_output_delta(
+                            parsers[i],
+                            request,
+                            output,
+                            prompt_ids,
+                            early_stop=True,
+                        )
+                    finished[i] = output.finished()
+
+                if result is None:
+                    result = res
+                elif res.outputs or res.finished:
+                    if res.metrics is not None:
+                        result.metrics = res.metrics
+                    if res.kv_transfer_params is None:
+                        res.kv_transfer_params = result.kv_transfer_params
+                    if res.ec_transfer_params is None:
+                        res.ec_transfer_params = result.ec_transfer_params
+                    result.add(res, aggregate=True)
+                if not res.finished and all(finished):
+                    result.finished = True
+                    break
+        finally:
+            if close := getattr(result_generator, "aclose", None):
+                await close()
+        if result is not None:
+            result.outputs.sort(key=lambda output: output.index)
+        return result
 
     async def chat_completion_full_generator(
         self,
@@ -927,8 +1005,15 @@ class OpenAIServingChat(GenerateBaseServing):
         final_res: RequestOutput | None = None
 
         try:
-            async for res in result_generator:
-                final_res = res
+            if not request.use_beam_search and should_use_parser_early_stop(
+                request, parser, self.enable_auto_tools
+            ):
+                final_res = await self._collect_chat_deltas(
+                    request, result_generator, tokenizer
+                )
+            else:
+                async for res in result_generator:
+                    final_res = res
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
 

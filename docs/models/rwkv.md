@@ -126,7 +126,9 @@ Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` and the chat temp
 
 For RWKV-7S artifacts with the ChatML template, serve with `--enable-auto-tool-choice --tool-call-parser rwkv7s`. This template wraps each JSON call in `<tool_call>...</tool_call>` and ends the assistant turn with `<|im_end|>`.
 
-Both parsers accept flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) and OpenAI function wrappers (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`). The wrapper's `id` and `type` fields are optional. The `arguments` field must contain an object or a JSON string encoding one.
+Both parsers accept flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) and OpenAI function wrappers (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`). The wrapper's `id`, `type`, and matching outer `name` fields are optional. When `arguments` is omitted, `input` is accepted as a fallback alias; the arguments value must be an object or a JSON string encoding one.
+
+After at least one valid tool call is parsed, only whitespace may separate consecutive parallel tool calls; generation stops early once `parallel_tool_calls=false` completes its first call, `</tool_calls>` closes a batch, or non-opener text appears after a closed call.
 
 ---
 
