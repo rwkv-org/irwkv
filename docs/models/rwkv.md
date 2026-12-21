@@ -122,9 +122,11 @@ Single GPU (`--pipeline-parallel-size 1`) and two-stage pipeline parallelism (`-
 
 ## Tool calling
 
-The canonical artifact chat template emits `**Tool Call:**` followed by a fenced JSON block (` ```json ... ``` `). Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` (and optionally `--reasoning-parser rwkv` for `<think>...</think>` extraction). Do not pass a copied chat template. See [Quickstart: Tool Calling](../usage/quickstart.md#6-tool-calling).
+Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` and the chat template from the model artifact. The parser recognizes the canonical `**Tool Call:**` followed by a fenced JSON block (```` ```json ... ``` ````). It also accepts the formats preferred by `rwkv7-g1n`, `<tool_call>...</tool_call>` and ```` ```tool_call ... ``` ````. Add `--reasoning-parser rwkv` to extract `<think>...</think>`. See [Quickstart: Tool Calling](../usage/quickstart.md#6-tool-calling).
 
 For RWKV-7S artifacts with the ChatML template, serve with `--enable-auto-tool-choice --tool-call-parser rwkv7s`. This template wraps each JSON call in `<tool_call>...</tool_call>` and ends the assistant turn with `<|im_end|>`.
+
+Both parsers accept flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) and OpenAI function wrappers (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`). The wrapper's `type` is optional. The `arguments` field must contain an object or a JSON string encoding one.
 
 ---
 

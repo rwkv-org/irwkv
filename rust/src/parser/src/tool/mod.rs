@@ -219,29 +219,76 @@ pub trait ToolParser: Send {
     fn reset(&mut self) -> String;
 }
 
-struct RwkvToolFormat {
+struct RwkvToolEnvelope {
     marker: &'static str,
     fence: Option<&'static str>,
     close: &'static str,
+}
+
+const CHATML_ENVELOPE: RwkvToolEnvelope = RwkvToolEnvelope {
+    marker: "<tool_call>",
+    fence: None,
+    close: "</tool_call>",
+};
+
+const TOOL_CALL_FENCE: &str = "```tool_call";
+
+struct RwkvToolFormat {
+    envelopes: &'static [RwkvToolEnvelope],
     turn_stops: &'static [&'static str],
     auto_parallel_turn_stop: bool,
 }
 
 static RWKV_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
-    marker: "**Tool Call:**",
-    fence: Some("```json"),
-    close: "```",
+    envelopes: &[
+        RwkvToolEnvelope {
+            marker: "**Tool Call:**",
+            fence: Some("```json"),
+            close: "```",
+        },
+        CHATML_ENVELOPE,
+        RwkvToolEnvelope {
+            marker: TOOL_CALL_FENCE,
+            fence: None,
+            close: "```",
+        },
+    ],
     turn_stops: &["✿", "\nUser:", "\n### User"],
     auto_parallel_turn_stop: false,
 };
 
 static RWKV7S_TOOL_FORMAT: RwkvToolFormat = RwkvToolFormat {
-    marker: "<tool_call>",
-    fence: None,
-    close: "</tool_call>",
+    envelopes: &[CHATML_ENVELOPE],
     turn_stops: &["<|im_end|>"],
     auto_parallel_turn_stop: true,
 };
+
+impl RwkvToolFormat {
+    /// Return the safe text length and the next confirmed opener, if any.
+    fn find_envelope(&self, text: &str) -> (usize, Option<&RwkvToolEnvelope>) {
+        for (start, _) in text.char_indices() {
+            let rest = &text[start..];
+            let Some(env) = self.envelopes.iter().find(|env| rest.starts_with(env.marker)) else {
+                continue;
+            };
+            if env.marker == TOOL_CALL_FENCE {
+                match rest.as_bytes().get(env.marker.len()) {
+                    Some(b' ' | b'\t' | b'\r' | b'\n' | b'{') => {}
+                    Some(_) => continue,
+                    None => return (start, None),
+                }
+            }
+            return (start, Some(env));
+        }
+        let overlap = self
+            .envelopes
+            .iter()
+            .map(|env| partial_prefix_len(text, env.marker))
+            .max()
+            .unwrap_or(0);
+        (text.len() - overlap, None)
+    }
+}
 
 impl StructuralTagBuilder for RwkvToolFormat {
     fn build(
@@ -253,21 +300,52 @@ impl StructuralTagBuilder for RwkvToolFormat {
         };
         use xgrammar_structural_tag::tool::{BuilderToolChoice, function_parameters};
 
-        let tags = ctx
+        if matches!(ctx.tool_choice, BuilderToolChoice::Auto) && ctx.function_tools.is_empty() {
+            return Ok(StructuralTag::new(Format::any_text()));
+        }
+
+        let json_pattern = |pattern: &str| Format::regex(pattern.replace(' ', r"[ \t\r\n]*"));
+        // Each argument schema needs its own root for local $ref resolution.
+        let mut functions = ctx
             .function_tools
             .iter()
             .map(|tool| {
-                let mut begin = format!("{}\n", self.marker);
-                if let Some(fence) = self.fence {
-                    begin.push_str(fence);
-                    begin.push('\n');
-                }
-                let name = serde_json::Value::from(tool.function.name.as_str());
-                begin.push_str(&format!("{{\"name\": {name}, \"arguments\": "));
-                TagFormat::new(
-                    begin,
+                Format::sequence(vec![
+                    Format::const_string(Value::from(tool.function.name.as_str()).to_string()),
+                    json_pattern(r#" , "arguments" : "#),
                     Format::JsonSchema(JsonSchemaFormat::new(function_parameters(&tool.function))),
-                    format!("}}\n{}", self.close),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let function_choices = if functions.len() == 1 {
+            functions.pop().expect("single function tool")
+        } else {
+            Format::or(functions)
+        };
+        let function = Format::sequence(vec![
+            json_pattern(r#"\{ "name" : "#),
+            function_choices,
+            json_pattern(r" \} "),
+        ]);
+        let wrapped = Format::sequence(vec![
+            json_pattern(r#"\{ ("type" : "function" , )?"function" : "#),
+            function.clone(),
+            json_pattern(r"\} "),
+        ]);
+        let payload = Format::or(vec![function, wrapped]);
+        let triggers = self.envelopes.iter().map(|env| env.marker).collect::<Vec<_>>();
+        let tags = self
+            .envelopes
+            .iter()
+            .map(|env| {
+                let prefix = match env.fence {
+                    Some(fence) => json_pattern(&format!(" {fence} ")),
+                    None => json_pattern(" "),
+                };
+                TagFormat::new(
+                    env.marker,
+                    Format::sequence(vec![prefix, payload.clone()]),
+                    env.close,
                 )
             })
             .collect::<Vec<_>>();
@@ -279,11 +357,10 @@ impl StructuralTagBuilder for RwkvToolFormat {
             Format::optional(stop)
         };
         let format = match ctx.tool_choice {
-            BuilderToolChoice::Auto if tags.is_empty() => Format::any_text(),
             BuilderToolChoice::Auto => {
                 let single = !ctx.options.parallel_tool_calls;
                 let calls = Format::TriggeredTags(
-                    TriggeredTagsFormat::new(&[self.marker], tags).with_stop_after_first(single),
+                    TriggeredTagsFormat::new(&triggers, tags).with_stop_after_first(single),
                 );
                 if single || self.auto_parallel_turn_stop {
                     Format::sequence(vec![calls, optional_turn_stop()])
@@ -292,7 +369,7 @@ impl StructuralTagBuilder for RwkvToolFormat {
                 }
             }
             choice => {
-                let mut excluded = vec![self.marker];
+                let mut excluded = triggers;
                 excluded.extend_from_slice(self.turn_stops);
                 Format::sequence(vec![
                     Format::any_text_excluding(&excluded),
@@ -310,7 +387,7 @@ impl StructuralTagBuilder for RwkvToolFormat {
     }
 }
 
-/// Parse RWKV's fenced JSON tool calls.
+/// Parse RWKV's fenced JSON and ChatML tool calls.
 pub type RwkvToolParser = RwkvJsonToolParser<false>;
 
 /// Parse RWKV-7S's ChatML tool calls.
@@ -319,11 +396,11 @@ pub type Rwkv7sToolParser = RwkvJsonToolParser<true>;
 /// Shared incremental JSON tool parser for the RWKV chat templates.
 pub struct RwkvJsonToolParser<const CHATML: bool> {
     buffer: String,
-    tool_prefix: Option<String>,
+    tool_prefix: String,
+    tool_call_end: Option<&'static str>,
     payload: String,
     tool_names: HashSet<String>,
     tool_index: usize,
-    saw_marker: bool,
     blocked: bool,
 }
 
@@ -336,11 +413,20 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
 
     fn parse_payload(&self, payload: &str) -> Option<(String, Value)> {
         let value = serde_json::from_str::<Value>(payload).ok()?;
-        let name = value.get("name").and_then(Value::as_str)?;
+        let function = match (value.get("name"), value.get("function")) {
+            (None, Some(function)) => {
+                if value.get("type").is_some_and(|kind| kind != "function") {
+                    return None;
+                }
+                function
+            }
+            _ => &value,
+        };
+        let name = function.get("name")?.as_str()?;
         if !self.tool_names.is_empty() && !self.tool_names.contains(name) {
             return None;
         }
-        let arguments = value.get("arguments")?;
+        let arguments = function.get("arguments")?;
         let arguments = if let Some(text) = arguments.as_str() {
             serde_json::from_str::<Value>(text).ok()?
         } else {
@@ -353,7 +439,8 @@ impl<const CHATML: bool> RwkvJsonToolParser<CHATML> {
     }
 
     fn take_pending_text(&mut self) -> String {
-        let mut text = self.tool_prefix.take().unwrap_or_default();
+        self.tool_call_end = None;
+        let mut text = std::mem::take(&mut self.tool_prefix);
         text.push_str(&self.payload);
         self.payload.clear();
         text.push_str(&self.buffer);
@@ -383,11 +470,11 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
     fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
             buffer: String::new(),
-            tool_prefix: None,
+            tool_prefix: String::new(),
+            tool_call_end: None,
             payload: String::new(),
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
             tool_index: 0,
-            saw_marker: false,
             blocked: false,
         }))
     }
@@ -407,34 +494,23 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
             return Ok(());
         }
 
-        let RwkvToolFormat {
-            marker,
-            fence,
-            close,
-            ..
-        } = *Self::FORMAT;
         self.buffer.push_str(chunk);
         while !self.buffer.is_empty() {
-            if self.tool_prefix.is_none() {
-                let Some(marker_start) = self.buffer.find(marker) else {
-                    let end = self.buffer.len() - partial_prefix_len(&self.buffer, marker);
-                    if end > 0 {
-                        if !self.saw_marker {
-                            output.push_text(&self.buffer[..end]);
-                        }
-                        self.buffer.drain(..end);
+            let close = if let Some(close) = self.tool_call_end {
+                close
+            } else {
+                let (end, envelope) = Self::FORMAT.find_envelope(&self.buffer);
+                if end > 0 {
+                    if self.tool_index == 0 {
+                        output.push_text(&self.buffer[..end]);
                     }
+                    self.buffer.drain(..end);
+                }
+                let Some(envelope) = envelope else {
                     break;
                 };
-                if marker_start > 0 {
-                    if !self.saw_marker {
-                        output.push_text(&self.buffer[..marker_start]);
-                    }
-                    self.buffer.drain(..marker_start);
-                }
-                self.saw_marker = true;
-                let mut payload_start = marker.len();
-                if let Some(fence) = fence {
+                let mut payload_start = envelope.marker.len();
+                if let Some(fence) = envelope.fence {
                     let stripped = self.buffer[payload_start..].trim_start();
                     if stripped.is_empty() {
                         break;
@@ -448,9 +524,11 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
                     }
                     payload_start = self.buffer.len() - stripped.len() + fence.len();
                 }
-                self.tool_prefix = Some(self.buffer[..payload_start].to_string());
+                self.tool_prefix.push_str(&self.buffer[..payload_start]);
+                self.tool_call_end = Some(envelope.close);
                 self.buffer.drain(..payload_start);
-            }
+                envelope.close
+            };
 
             let Some(call_end) = self.buffer.find(close) else {
                 let payload_end = self.buffer.len() - partial_prefix_len(&self.buffer, close);
@@ -476,7 +554,8 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
                 arguments: arguments.to_string(),
             });
             self.tool_index += 1;
-            self.tool_prefix = None;
+            self.tool_prefix.clear();
+            self.tool_call_end = None;
             self.payload.clear();
             self.buffer.drain(..call_end + close.len());
         }
@@ -495,7 +574,6 @@ impl<const CHATML: bool> ToolParser for RwkvJsonToolParser<CHATML> {
 
     fn reset(&mut self) -> String {
         self.tool_index = 0;
-        self.saw_marker = false;
         self.blocked = false;
         self.take_pending_text()
     }

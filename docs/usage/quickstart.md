@@ -159,7 +159,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## 6. Tool Calling
 
-The canonical `transformers-rwkv` chat template emits `**Tool Call:**` followed by a fenced JSON block (` ```json ... ``` `). Load the template directly from the model artifact (do not pass a copied template) and enable the native RWKV tool parser:
+Load the chat template directly from the model artifact and enable the native RWKV tool parser.
 
 ```bash
 irwkv serve /path/to/rwkv-checkpoint \
@@ -169,6 +169,8 @@ irwkv serve /path/to/rwkv-checkpoint \
   --enable-auto-tool-choice \
   --tool-call-parser rwkv
 ```
+
+`--tool-call-parser rwkv` recognizes the template's `**Tool Call:**` followed by a `json` code fence and the two formats preferred by `rwkv7-g1n`, `<tool_call>...</tool_call>` and ```` ```tool_call ... ``` ````. Each accepts flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) or an OpenAI function wrapper (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`).
 
 Supplying `tools` in a chat request automatically selects `tools_generation_config.json` regardless of `fake_cot_mode`. The RWKV tool parser supports both streaming and non-streaming requests with `auto`, `required`, or named tool choices.
 

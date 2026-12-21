@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn rwkv_auto_grammar_uses_the_tool_call_trigger() {
+    fn rwkv_auto_grammar_uses_all_tool_call_triggers() {
         for (parallel, strict, structured) in [
             (false, None, false),
             (false, None, true),
@@ -400,23 +400,12 @@ mod tests {
             let tag =
                 serde_json::to_value(xgrammar_structural_tag::StructuralTag::new(built.format))
                     .unwrap();
-            if parallel {
-                assert_eq!(tag["format"]["type"], "triggered_tags");
-                assert_eq!(
-                    tag["format"]["triggers"],
-                    serde_json::json!(["**Tool Call:**"])
-                );
-                assert!(!tag["format"]["stop_after_first"].as_bool().unwrap_or(false));
+            let calls = if parallel {
+                &tag["format"]
             } else {
                 assert_eq!(tag["format"]["type"], "sequence");
                 let elements = tag["format"]["elements"].as_array().unwrap();
                 assert_eq!(elements.len(), 2);
-                assert_eq!(elements[0]["type"], "triggered_tags");
-                assert_eq!(
-                    elements[0]["triggers"],
-                    serde_json::json!(["**Tool Call:**"])
-                );
-                assert_eq!(elements[0]["stop_after_first"], serde_json::json!(true));
                 assert_eq!(elements[1]["type"], "optional");
                 assert_eq!(elements[1]["content"]["type"], "or");
                 let stop_values: Vec<&str> = elements[1]["content"]["elements"]
@@ -426,6 +415,14 @@ mod tests {
                     .map(|item| item["value"].as_str().unwrap())
                     .collect();
                 assert_eq!(stop_values, vec!["✿", "\nUser:", "\n### User"]);
+                &elements[0]
+            };
+            assert_eq!(calls["type"], "triggered_tags");
+            assert_eq!(calls["stop_after_first"], !parallel);
+            let markers = ["**Tool Call:**", "<tool_call>", "```tool_call"];
+            assert_eq!(calls["triggers"], serde_json::json!(markers));
+            for (index, marker) in markers.iter().enumerate() {
+                assert_eq!(calls["tags"][index]["begin"], *marker);
             }
         }
     }
@@ -467,11 +464,8 @@ mod tests {
             let elements = tag["format"]["elements"].as_array().unwrap();
             assert_eq!(elements[0]["triggers"], serde_json::json!(["<tool_call>"]));
             assert_eq!(elements[0]["stop_after_first"], !parallel);
-            assert_eq!(
-                elements[0]["tags"][0]["begin"],
-                "<tool_call>\n{\"name\": \"lookup\", \"arguments\": "
-            );
-            assert_eq!(elements[0]["tags"][0]["end"], "}\n</tool_call>");
+            assert_eq!(elements[0]["tags"][0]["begin"], "<tool_call>");
+            assert_eq!(elements[0]["tags"][0]["end"], "</tool_call>");
             assert_eq!(elements[1]["content"]["value"], "<|im_end|>");
         }
     }
