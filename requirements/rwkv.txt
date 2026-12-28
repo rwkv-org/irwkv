@@ -4,7 +4,7 @@
 torch==2.13.0
 transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@866f112cbadb93c8571bdbe45a977981431d590a
 tokenizers @ git+https://github.com/rwkv-rs/tokenizers-rwkv.git@c5d8dde5ff49c70e4656199d5033a84e03c21b2b#subdirectory=bindings/python
-FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@b30a529adc6817bd3fda4083459b2d89031ce947
+FlashRWKV2==0.2.0a11
 flashinfer-python==0.7.2.post1
 ninja
 setuptools>=77.0.3,<81.0.0
