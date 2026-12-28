@@ -383,9 +383,11 @@ def use_penalty(sampling_params: SamplingParams) -> bool:
 def _rwkv_penalty_step(penalties, columns, token, decay, frequency, presence):
     seen = (penalties != 0) | (penalties.to(tl.int32, bitcast=True) < 0)
     sampled = columns == token
-    increment = frequency + tl.where(seen, 0.0, presence)
-    updated = tl.fma(penalties, decay, tl.where(sampled, increment, 0.0))
-    # Rapid-Sampling uses negative zero to retain presence history at zero decay.
+    # Keep presence fixed and decay only the accumulated frequency penalty.
+    decayed = tl.fma(penalties, decay, (1.0 - decay) * presence)
+    base = tl.where(seen, decayed, tl.where(sampled, presence, 0.0))
+    updated = base + tl.where(sampled, frequency, 0.0)
+    # Rapid-Sampling marks seen tokens with negative zero when penalties cancel.
     bits = updated.to(tl.uint32, bitcast=True)
     history = tl.where((seen | sampled) & (updated == 0), 0x80000000, 0).to(tl.uint32)
     return (bits | history).to(tl.float32, bitcast=True)

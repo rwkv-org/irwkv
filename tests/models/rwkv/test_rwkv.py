@@ -135,7 +135,7 @@ class _FakeStateHandle:
 
 def _fake_flashrwkv2() -> ModuleType:
     module: Any = ModuleType("flashrwkv2")
-    module.__version__ = "0.2.0a8"
+    module.__version__ = "0.2.0a11"
 
     module.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor = _FakeStateHandle
     module.prepare_tmix_wkv7_recurrent_fp16_state_from_tensor = _FakeStateHandle
@@ -3710,7 +3710,10 @@ def test_rwkv7s_align_schedules_overlapping_verification(tiny_rwkv7s_checkpoint)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_rwkv7s_zero_decay_preserves_rapid_sampling_presence_history():
+@pytest.mark.parametrize(
+    ("penalty_decay", "frequency_penalty"), [(0.0, 0.09), (0.994, 0.09), (1.0, -1.0)]
+)
+def test_rwkv7s_penalties_match_rapid_sampling(penalty_decay, frequency_penalty):
     from irwkv.v1.worker.gpu.sample.penalties import _rwkv_advance
 
     flash = _load_flashrwkv2()
@@ -3719,8 +3722,8 @@ def test_rwkv7s_zero_decay_preserves_rapid_sampling_presence_history():
     actual = torch.zeros_like(expected)
     slot = torch.zeros(1, device="cuda", dtype=torch.int32)
     count = torch.ones_like(slot)
-    decay = torch.zeros(1, device="cuda")
-    frequency = torch.full_like(decay, 0.09)
+    decay = torch.full((1,), penalty_decay, device="cuda")
+    frequency = torch.full_like(decay, frequency_penalty)
     presence = torch.ones_like(decay)
 
     for token in (7, 3, 7, 1, 3):
