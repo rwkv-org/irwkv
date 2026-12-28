@@ -430,8 +430,8 @@ class SamplingParams(
     still computed. Conflict checking is performed at the engine level."""
 
     penalty_decay: float = 1.0
-    """Decay applied to model-specific additive token penalties after each
-    sampled token. One disables decay."""
+    """RWKV decay factor for accumulated frequency penalties. Presence
+    penalties stay fixed. One disables decay."""
 
     @staticmethod
     def from_optional(

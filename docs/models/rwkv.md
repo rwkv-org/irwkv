@@ -90,7 +90,7 @@ See [CUDA Graph Capture and Kernel Preparation](../usage/serving.md#3-cuda-graph
 
 ## Decoding defaults
 
-RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_forward_varlen`), where `frequency_penalty` is the additive increment and `penalty_decay` decays each request's per-token penalty state.
+RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_forward_varlen`). Each generated token incurs a fixed `presence_penalty` on its first occurrence. At each step, `penalty_decay` scales only the accumulated frequency penalties before `frequency_penalty` is added to the sampled token, including its first occurrence.
 
 Unless `--generation-config irwkv` is passed to disable artifact profiles, every RWKV-7 artifact must ship **three standalone `GenerationConfig` files** containing all six Rapid-Sampling fields (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`, `penalty_decay`). Omit `_from_model_config` or set it to `false` so Transformers does not rebuild from `config.json` and drop RWKV-specific fields.
 
