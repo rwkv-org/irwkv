@@ -174,6 +174,8 @@ class Rwkv7sExperts(nn.Module):
         intermediate = config.moe_intermediate_size
         self.precision = precision
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
+        # Consume each projection before the transfer buffer is reused.
+        self._load_weights_in_place = True
         for name, rows, cols in (
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
@@ -208,7 +210,6 @@ class Rwkv7sExperts(nn.Module):
                         },
                     )
                     self.register_buffer(f"{name}{suffix}", buffer)
-                self._load_weights_in_place = True
             else:
                 if self.expert_weight_only:
                     # Expose the checkpoint shape over cuTile's native storage.

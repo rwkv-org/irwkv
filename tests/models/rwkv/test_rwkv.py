@@ -3114,11 +3114,13 @@ def test_rwkv_graph_and_checkpoint_reload(
     batch_size = num_tokens if decode else 1
     max_seqlen = 1 if decode else num_tokens
 
+    bf16_weight_only = expert_weight_only and quantization is None
     merged_lora = (
         expert_weight_only
         and quantization == "nvfp4_mixed"
         and (not decode or reload_mode == "direct")
     )
+    exact_reload = bf16_weight_only or merged_lora
     lora = None
     if expert_weight_only and not merged_lora:
         lora = {**_LORA, "target_modules": ["r_proj"], "use_nora": False}
@@ -3138,7 +3140,7 @@ def test_rwkv_graph_and_checkpoint_reload(
             hf.num_experts_per_tok = 2
             hf.num_hidden_layers = 4
             hf.low_precision_edge_layers = 1
-            hf.moe_intermediate_size = 128
+            hf.moe_intermediate_size = 256 if bf16_weight_only else 128
             hf.shared_expert_intermediate_size = 64
             hf.deep_embed_dim = 8
             hf.rosa_dim = 16
@@ -3230,7 +3232,7 @@ def test_rwkv_graph_and_checkpoint_reload(
     with torch.cuda.stream(stream):
         model.get_rwkv_state_layer().warmup_live_metadata(graph_metadata)
         reset(model)
-        logits(model, graph_metadata)
+        eager = logits(model, graph_metadata)
         reset(model)
     graph_metadata.validated_metadata = None
     torch.cuda.current_stream().wait_stream(stream)
@@ -3239,6 +3241,8 @@ def test_rwkv_graph_and_checkpoint_reload(
         actual = logits(model, graph_metadata)
     reset(model)
     graph.replay()
+    if bf16_weight_only:
+        torch.testing.assert_close(actual, eager, rtol=0, atol=0)
     assert_bf16_parity(actual, expected)
     before = actual.clone()
 
@@ -3300,6 +3304,11 @@ def test_rwkv_graph_and_checkpoint_reload(
         start_reload(target)
         for name, value in updates.items():
             target.load_weights([(name, value)])
+            if target is model and quantization is None and ".mlp.experts." in name:
+                # Each packet must be consumed before the next projection arrives.
+                param = target.get_parameter(name)
+                assert param.data_ptr() == pointers[name]
+                torch.testing.assert_close(param, value, rtol=0, atol=0)
         finish_reload(
             target,
             SimpleNamespace(
@@ -3359,13 +3368,14 @@ def test_rwkv_graph_and_checkpoint_reload(
     reference.get_rwkv_state_layer().warmup_live_metadata(metadata)
     assert_bf16_parity(online, logits(reference, metadata))
 
-    if merged_lora:
+    if exact_reload:
         cold = make_model(quantization)
         cold.load_weights((weights | updates).items())
         cold.process_weights_after_loading()
         reset(cold)
         cold.get_rwkv_state_layer().warmup_live_metadata(metadata)
         torch.testing.assert_close(online, logits(cold, metadata), rtol=0, atol=0)
+    if merged_lora:
         checkpoint = tensors(cold)
         for name in packed:
             assert torch.equal(
@@ -3386,7 +3396,7 @@ def test_rwkv_graph_and_checkpoint_reload(
         )
     reset(model)
     graph.replay()
-    tolerance = 0 if merged_lora else 0.005
+    tolerance = 0 if exact_reload else 0.005
     torch.testing.assert_close(actual, online, rtol=tolerance, atol=tolerance)
 
 
