@@ -342,13 +342,10 @@ class InputProcessor:
                 parameter="routed_experts_prompt_start",
                 value=start,
             )
-        if self.model_config.enable_return_routed_experts:
-            if resumable:
-                raise IRWKVValidationError(
-                    "Returning routed experts does not support streaming input."
-                )
-            # A cached recurrent state does not contain the prefix's routes.
-            sampling_params.skip_reading_prefix_cache = True
+        if resumable and self.model_config.enable_return_routed_experts:
+            raise IRWKVValidationError(
+                "Returning routed experts does not support streaming input."
+            )
         rows = sampling_params.prompt_logprob_token_ids
         if rows is not None:
             start = sampling_params.prompt_logprob_start or 0

@@ -2226,6 +2226,9 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if self.irwkv_config.model_config.enable_return_routed_experts:
+                # Cached recurrent states do not contain the prefix's routes.
+                request.skip_reading_prefix_cache = True
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)

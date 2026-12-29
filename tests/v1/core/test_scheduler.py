@@ -510,6 +510,20 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+def test_routed_experts_recompute_cached_prompt():
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    seed, repeat = create_requests(
+        num_requests=2, num_tokens=32, max_tokens=1, same_prompt=True
+    )
+    scheduler.add_request(seed)
+    scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([seed])
+    )
+    scheduler.irwkv_config.model_config.enable_return_routed_experts = True
+    scheduler.add_request(repeat)
+    assert scheduler.schedule().num_scheduled_tokens[repeat.request_id] == 32
+
+
 def test_routed_experts_follow_async_prefill_chunks_and_batch_order():
     scheduler = create_scheduler(
         async_scheduling=True, max_num_batched_tokens=16, max_model_len=32
