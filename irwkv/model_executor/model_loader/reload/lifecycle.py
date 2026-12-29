@@ -49,7 +49,7 @@ def finish_reload(
         try:
             finalize_layerwise_reload(model, model_config)
         except BaseException:
-            abort_layerwise_reload(model)
+            abort_reload(model)
             raise
         if hasattr(model, "process_weights_after_loading"):
             model.process_weights_after_loading()
@@ -63,5 +63,7 @@ def abort_reload(model: torch.nn.Module) -> None:
             model.__dict__.pop("_direct_reload_begun", None)
         else:
             abort_layerwise_reload(model)
+        if hasattr(model, "abort_reload"):
+            model.abort_reload()
     finally:
         _weight_update_active = False

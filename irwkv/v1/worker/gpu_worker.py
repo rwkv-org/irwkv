@@ -57,6 +57,10 @@ from irwkv.distributed.weight_transfer import (
 from irwkv.logger import init_logger
 from irwkv.lora.request import LoRARequest
 from irwkv.model_executor.model_loader import get_model_loader
+from irwkv.model_executor.model_loader.reload.lifecycle import (
+    abort_reload,
+    weight_update_active,
+)
 from irwkv.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -279,7 +283,7 @@ class Worker(WorkerBase):
         ):
             for name, tensor in items:
                 if not tensor.is_cpu and tensor.data_ptr() not in target_ptrs:
-                    saved[f"{kind}:{name}"] = tensor.detach().to("cpu").clone()
+                    saved[f"{kind}:{name}"] = tensor.detach().to("cpu", copy=True)
         self._sleep_saved_speculator_tensors = saved
 
     @torch.no_grad()
@@ -306,10 +310,14 @@ class Worker(WorkerBase):
 
         # Save the buffers before level 2 sleep
         if level == 2:
+            # A trainer can disconnect between chunks, leaving layers on meta.
+            if self._weight_update_active and weight_update_active():
+                self._abort_weight_update()
             model = self.model_runner.model
             self._save_sleep_parameters(model)
             self._sleep_saved_buffers = {
-                name: buffer.cpu().clone() for name, buffer in model.named_buffers()
+                name: buffer.detach().to("cpu", copy=True)
+                for name, buffer in model.named_buffers()
             }
             self._save_sleep_speculator_tensors(model)
 
@@ -1438,18 +1446,17 @@ class Worker(WorkerBase):
                     local_update_info = update_info
                 self.weight_transfer_engine.update_weights(local_update_info)
             except BaseException:
-                from irwkv.model_executor.model_loader.reload.lifecycle import (
-                    abort_reload,
-                    weight_update_active,
-                )
-
-                try:
-                    if weight_update_active():
-                        abort_reload(self.weight_transfer_engine.model)
-                finally:
-                    self._weight_update_active = False
-                    self.weight_transfer_engine.reset_weight_update_target()
+                self._abort_weight_update()
                 raise
+
+    def _abort_weight_update(self) -> None:
+        assert self.weight_transfer_engine is not None
+        try:
+            if weight_update_active():
+                abort_reload(self.weight_transfer_engine.model)
+        finally:
+            self._weight_update_active = False
+            self.weight_transfer_engine.reset_weight_update_target()
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update session."""

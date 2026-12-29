@@ -1150,6 +1150,14 @@ def test_checkpoint_reload_preserves_runtime_weights(monkeypatch, mode) -> None:
     torch.testing.assert_close(attention.a0, unchanged)
     torch.testing.assert_close(attention.w1_canonical, weight.T)
 
+    # An aborted embedding update must not satisfy the next update's check.
+    start_reload(model)
+    model.load_weights(
+        [("model.embed_tokens.weight", weights["model.embed_tokens.weight"])]
+    )
+    abort_reload(model)
+    assert not weight_update_active()
+
     start_reload(model)
     model.load_weights(
         [("model.embedding_norm.weight", weights["model.embedding_norm.weight"])]
@@ -1161,13 +1169,6 @@ def test_checkpoint_reload_preserves_runtime_weights(monkeypatch, mode) -> None:
     model.load_weights(weights.items())
     finish_reload(model, model_config, torch.device("cpu"))
 
-    start_reload(model)
-    model.load_weights([("model.layers.1.linear_attn.w1", weight)])
-    abort_reload(model)
-    assert not weight_update_active()
-    start_reload(model)
-    model.load_weights(weights.items())
-    finish_reload(model, model_config, torch.device("cpu"))
     torch.testing.assert_close(attention.w1, weights["model.layers.1.linear_attn.w1"])
 
 
@@ -3956,3 +3957,65 @@ def test_worker_sleep_level2_preserves_non_aliased_speculator_weights():
     assert torch.all(spec_model.own_param == 3.0)
     assert torch.equal(spec_model.d2t, torch.arange(4, device=device))
     assert resets == [True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_worker_sleep_aborts_interrupted_ipc_reload(monkeypatch, default_irwkv_config):
+    from irwkv.config.weight_transfer import WeightTransferConfig
+    from irwkv.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+    from irwkv.v1.worker.gpu_worker import Worker
+
+    monkeypatch.setenv("IRWKV_RELOAD_MODE", "layerwise")
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 0))
+    config = SimpleNamespace(
+        num_experts=2,
+        hidden_size=128,
+        moe_intermediate_size=128,
+        expert_weight_only=True,
+    )
+    with torch.device("cuda"):
+        model = torch.nn.Linear(4, 4, bias=False)
+        model.register_buffer("w1_canonical", torch.empty(4), persistent=False)
+        model.register_buffer("weight_view", model.weight.detach().T, persistent=False)
+        model.experts = Rwkv7sExperts(config, precision="nvfp4")
+        record_metadata_for_reloading(model)
+    buffers = dict(model.named_buffers())
+    for i, buffer in enumerate(buffers.values(), 1):
+        buffer.fill_(i)
+
+    worker = object.__new__(Worker)
+    worker.irwkv_config = default_irwkv_config
+    worker.model_config = default_irwkv_config.model_config = SimpleNamespace(
+        enable_nccl_comm_suspend=False, sleep_preserve_parameter_names=[]
+    )
+    worker.model_runner = MagicMock(model=model)
+    worker._sleep_mode_backend = MagicMock()
+    worker._weight_update_active = False
+    engine = IPCWeightTransferEngine(
+        WeightTransferConfig(backend="ipc"),
+        default_irwkv_config,
+        torch.device("cuda"),
+        model,
+    )
+    worker.weight_transfer_engine = engine
+
+    worker.start_weight_update()
+    engine._packed_importer._entry = ((), torch.ones(1))
+    model.weight.weight_loader(model.weight, torch.zeros(4, 4, device="cuda"))
+    assert model.w1_canonical.is_meta
+    assert not model.experts.up_proj_scale.is_meta
+    worker.sleep(level=2)
+    assert not weight_update_active()
+    assert engine._packed_importer._entry is None
+    for buffer in buffers.values():
+        buffer.zero_()
+    worker.wake_up(tags=["kv_cache"])
+    assert not model.w1_canonical.any()
+    worker.wake_up(tags=["weights"])
+    for i, (name, buffer) in enumerate(buffers.items(), 1):
+        assert model.get_buffer(name) is buffer
+        assert torch.all(buffer.float() == i)
+
+    worker.start_weight_update()
+    worker.finish_weight_update()

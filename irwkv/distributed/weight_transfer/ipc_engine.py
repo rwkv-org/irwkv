@@ -243,6 +243,10 @@ class IPCWeightTransferEngine(
 
         self.model.load_weights(weights)
 
+    def reset_weight_update_target(self) -> None:
+        self._packed_importer.close()
+        super().reset_weight_update_target()
+
     def shutdown(self) -> None:
         self._packed_importer.close()
 
