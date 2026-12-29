@@ -1879,6 +1879,8 @@ def test_rapid_sampler_reports_requested_scores(mode, prefill_lens) -> None:
     )
     logits[1, :3] = torch.tensor([1.0, 3.0, 4.0], device=logits.device)
     raw_logits = logits.clone()
+    states_before = sampler._rapid_sampling_states.clone()
+    penalties_before = penalties.clone()
     if mode == "processed_logprobs":
         expected = torch.full_like(logits, -torch.inf)
         # Min-p leaves weights [8, 4, 2]. Nucleus sampling retains 70% of
@@ -1892,21 +1894,42 @@ def test_rapid_sampler_reports_requested_scores(mode, prefill_lens) -> None:
 
     output = sampler(logits, batch)
     torch.testing.assert_close(logits, raw_logits)
-    assert output.num_sampled.tolist() == [length == 1 for length in prefill_lens]
+    active = [length == 1 for length in prefill_lens]
+    assert output.num_sampled.tolist() == active
+    assert not output.num_rejected.any()
+    for row, slot in enumerate(batch.idx_mapping_np):
+        if not active[row]:
+            assert output.sampled_token_ids[row, 0] == 0
+            assert torch.equal(
+                sampler._rapid_sampling_states[slot], states_before[slot]
+            )
+            assert torch.equal(penalties[slot], penalties_before[slot])
+
     scores = output.logprobs_tensors
+    if not any(active):
+        assert scores is None
+        return
+
     assert scores is not None
-    for row, length in enumerate(prefill_lens):
-        if length > 1:
+    # Only a sampling request contributes its top-k or custom IDs to the width.
+    width = 5 if active[1] else 3
+    assert scores.logprobs.shape == scores.logprob_token_ids.shape == (2, width)
+    for row, ready in enumerate(active):
+        if not ready:
             assert torch.isneginf(scores.logprobs[row]).all()
+            assert not scores.logprob_token_ids[row].any()
+            assert scores.selected_token_ranks[row] == 0
             continue
         selected = output.sampled_token_ids[row, 0].item()
         assert selected in (0, 1) if row == 0 else selected == 1
-        token_ids = [selected, 0, 1, 0, 0] if row == 0 else [selected, 2, 1, 0, 4]
-        assert scores.logprob_token_ids[row].tolist() == token_ids
-        count = 3 if row == 0 else 5
+        token_ids = [selected, 0, 1] if row == 0 else [selected, 2, 1, 0, 4]
+        count = len(token_ids)
+        assert scores.logprob_token_ids[row].tolist() == token_ids + [0] * (
+            width - count
+        )
         torch.testing.assert_close(
             scores.logprobs[row, :count],
-            expected[row, token_ids[:count]],
+            expected[row, token_ids],
             rtol=1e-5,
             atol=1e-5,
         )
