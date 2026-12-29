@@ -81,6 +81,7 @@ def test_rwkv_quantization_validation(
 ):
     config = SimpleNamespace(
         architecture=architecture,
+        hf_config=SimpleNamespace(),
         quantization=EngineArgs(quantization=requested).quantization,
         model_arch_config=SimpleNamespace(
             quantization_config=(
@@ -97,6 +98,34 @@ def test_rwkv_quantization_validation(
         ModelConfig._verify_quantization(config)
         assert config.quantization == expected
         assert ModelConfig.is_nvfp4_quantized(config) == (expected == "nvfp4_mixed")
+
+
+@pytest.mark.parametrize(
+    ("rank", "mode", "requested", "checkpoint", "expected"),
+    [
+        (4, "bf16", None, None, None),
+        (4, "fp8", None, None, "fp8"),
+        (4, "nvfp4_mixed", None, None, "nvfp4_mixed"),
+        (4, None, None, None, "nvfp4_mixed"),
+        (0, "bf16", None, None, "nvfp4_mixed"),
+        (4, "fp8", "bf16", None, None),
+        (4, "bf16", None, "fp8", "fp8"),
+    ],
+)
+def test_rwkv7s_expert_lora_quantization(rank, mode, requested, checkpoint, expected):
+    hf = SimpleNamespace(expert_lora_rank=rank)
+    if mode is not None:
+        hf.low_precision_mode = mode
+    config = SimpleNamespace(
+        architecture="Rwkv7sForCausalLM",
+        hf_config=hf,
+        quantization=requested,
+        model_arch_config=SimpleNamespace(
+            quantization_config={"quant_method": checkpoint} if checkpoint else None
+        ),
+    )
+    ModelConfig._verify_quantization(config)
+    assert config.quantization == expected
 
 
 class _FakeStateHandle:
@@ -3095,6 +3124,7 @@ def _require_rwkv7s_moe(precision, expert_weight_only):
 @pytest.mark.parametrize(("precision", "tokens"), [("fp8", 3), ("nvfp4", 65)])
 @torch.inference_mode()
 def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens):
+    from irwkv.model_executor.layers.fused_moe import _get_lora_workspace
     from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
 
     _require_rwkv7s_moe(precision, True)
@@ -3130,9 +3160,12 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         experts(hidden, ids, weights)
+    eager_cache = _get_lora_workspace.cache_info()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         actual = experts(hidden, ids, weights)
+    assert _get_lora_workspace.cache_info() == eager_cache
+    _get_lora_workspace.cache_clear()
     graph.replay()
     up = (hidden.float() * gain).bfloat16()
     expected = up.float().relu().square().bfloat16()

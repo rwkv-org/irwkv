@@ -98,6 +98,13 @@ and `[experts, out_features, rank]`. FlashRWKV2's `infer_cmix_routed_lora_bf16`
 adds each scaled update to the FP32 cuTile projection before BF16 rounding.
 The up projection applies squared ReLU after adding the update.
 
+Independent expert factors require an irwkv version with routed LoRA support.
+For standard Transformers inference, use the merged export. With a positive
+`expert_lora_rank` and no checkpoint `quantization_config`, irwkv defaults to
+the HF `low_precision_mode` (`bf16`, `fp8`, or `nvfp4_mixed`). The default
+remains `nvfp4_mixed` when the field is absent. An explicit `--quantization`
+overrides this preference. Use `bf16` to disable quantization.
+
 A base checkpoint may omit all expert factors, which start at zero. Send all
 factors together in one update, possibly across multiple packets. After the
 initial full NCCL sync, omit frozen expert weights and scales while they remain

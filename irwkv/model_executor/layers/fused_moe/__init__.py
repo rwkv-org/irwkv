@@ -118,20 +118,17 @@ def _cutlass_fp8_moe(
     )[0]
 
 
-@lru_cache(maxsize=64)
-def _get_lora_workspace(
+def _allocate_lora_workspace(
     device: torch.device,
     num_experts: int,
     top_k: int,
-    width: int,
     token_capacity: int,
     block_size: int,
     _stream_handle: int,
-) -> tuple["Workspace", torch.Tensor]:
+) -> "Workspace":
     from flashinfer.fused_moe.cutile import moe
 
-    # Only allocate routing metadata. Both projections reuse one FP32 buffer.
-    workspace = moe.allocate_workspace(
+    return moe.allocate_workspace(
         num_tokens=token_capacity,
         hidden_size=0,
         intermediate_size=0,
@@ -142,10 +139,9 @@ def _get_lora_workspace(
         device=device,
         allocate_activation_output=False,
     )
-    scratch = torch.empty(
-        token_capacity * top_k * width, dtype=torch.float32, device=device
-    )
-    return workspace, scratch
+
+
+_get_lora_workspace = lru_cache(maxsize=64)(_allocate_lora_workspace)
 
 
 def _cutile_lora_moe(
@@ -169,14 +165,21 @@ def _cutile_lora_moe(
     experts, intermediate, _ = up_lora[1].shape
     stream = torch.cuda.current_stream(hidden_states.device)
     block_size = 16 if assignments <= 16 * experts else 32
-    workspace, scratch = _get_lora_workspace(
+    # Captured pointers must belong to the graph pool, independent of eager eviction.
+    capturing = torch.cuda.is_current_stream_capturing()
+    allocate = _allocate_lora_workspace if capturing else _get_lora_workspace
+    workspace = allocate(
         hidden_states.device,
         experts,
         top_k,
-        max(intermediate, hidden),
-        1 << max(6, (tokens - 1).bit_length()),
+        tokens if capturing else 1 << max(6, (tokens - 1).bit_length()),
         block_size,
         stream.cuda_stream,
+    )
+    scratch = torch.empty(
+        assignments * max(intermediate, hidden),
+        dtype=torch.float32,
+        device=hidden_states.device,
     )
     routing = moe._permute(topk_ids, experts, block_size, workspace)
     config = moe.GemmConfig(tile_n=128, tile_k=128, occupancy=2)

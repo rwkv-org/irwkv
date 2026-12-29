@@ -991,6 +991,13 @@ class ModelConfig:
             "RwkvForCausalLM": ("fp8",),
             "Rwkv7sForCausalLM": ("nvfp4_mixed", "fp8"),
         }.get(self.architecture, ())
+        if (
+            self.quantization is None
+            and checkpoint_config is None
+            and self.architecture == "Rwkv7sForCausalLM"
+            and getattr(self.hf_config, "expert_lora_rank", 0) > 0
+        ):
+            self.quantization = getattr(self.hf_config, "low_precision_mode", None)
         if self.quantization in ("none", "bf16"):
             if checkpoint_config is not None:
                 raise ValueError(
