@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from irwkv.multimodal.inputs import MultiModalFeatureSpec
@@ -21,6 +22,7 @@ from irwkv.v1.engine import (
 )
 from irwkv.v1.kv_hints import KvHintsEnvelope
 from irwkv.v1.metrics.stats import PrefillStats
+from irwkv.v1.outputs import RoutedExpertsLists
 from irwkv.v1.structured_output.request import StructuredOutputRequest
 from irwkv.v1.utils import ConstantList
 
@@ -207,6 +209,7 @@ class Request:
         self.num_preemptions = 0
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
+        self.prompt_routed_experts: np.ndarray | None = None
 
         self.block_hashes: list[BlockHash] = []
         # Store the block hasher without binding self to avoid creating a
@@ -326,6 +329,37 @@ class Request:
             return None
         events, self.events = self.events, []
         return events
+
+    def take_routed_experts(
+        self,
+        routes: RoutedExpertsLists,
+        req_index: int,
+        num_new_tokens: int,
+        num_drafts: int,
+    ) -> np.ndarray | None:
+        lo, hi = routes.query_start_loc[req_index : req_index + 2]
+        rows = routes.expert_ids[lo:hi]
+        if self.num_output_tokens > num_new_tokens:
+            # On resume, only the final query and its accepted drafts are new.
+            if not num_new_tokens:
+                return None
+            return rows[-(1 + num_drafts) :][:num_new_tokens]
+
+        assert self.sampling_params is not None
+        start = self.sampling_params.routed_experts_prompt_start
+        chunk_start = int(routes.num_computed_prefill_tokens[req_index])
+        rows = rows[max(0, start - chunk_start) :]
+        if not num_new_tokens and len(rows) and self.prompt_routed_experts is None:
+            self.prompt_routed_experts = np.empty(
+                (self.num_prompt_tokens - start, *rows.shape[1:]), dtype=rows.dtype
+            )
+        if self.prompt_routed_experts is not None:
+            offset = max(0, chunk_start - start)
+            self.prompt_routed_experts[offset : offset + len(rows)] = rows
+            if num_new_tokens:
+                rows = self.prompt_routed_experts
+                self.prompt_routed_experts = None
+        return rows if num_new_tokens else None
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Annotated, Any, Literal, TypeAlias
 
+import numpy as np
+import pybase64
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -393,6 +395,26 @@ class GenerateLogProbs(BaseModel):
     content: list[GenerateLogProbsContent] | None = None
 
 
+class RoutedExperts(BaseModel):
+    """C-order expert IDs packed for rollout clients."""
+
+    data: str
+    shape: tuple[int, int, int]
+    dtype: Literal["uint8", "int16"]
+
+    @classmethod
+    def from_numpy(cls, routes: np.ndarray | None) -> "RoutedExperts | None":
+        if routes is None:
+            return None
+        if routes.dtype != np.uint8 and routes.max(initial=0) < 256:
+            routes = routes.astype(np.uint8)
+        return cls(
+            data=pybase64.b64encode(memoryview(routes)).decode("ascii"),
+            shape=routes.shape,
+            dtype=routes.dtype.name,
+        )
+
+
 class GenerateChoiceBase(BaseModel):
     """Fields shared by every `output_mode` of a non-streaming choice."""
 
@@ -401,6 +423,9 @@ class GenerateChoiceBase(BaseModel):
     finish_reason: str | None = "stop"
     token_ids: list[int] | None = None
     sampling_mask: list[list[int]] | None = None
+    routed_experts: RoutedExperts | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("token_ids")
     @classmethod
@@ -432,6 +457,9 @@ class GenerateStreamChoiceBase(BaseModel):
     finish_reason: str | None = None
     token_ids: list[int] | None = None
     sampling_mask: list[list[int]] | None = None
+    routed_experts: RoutedExperts | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class GenerateTokensStreamChoice(GenerateStreamChoiceBase):

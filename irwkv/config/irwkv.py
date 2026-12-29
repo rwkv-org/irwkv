@@ -755,6 +755,19 @@ class IrwkvConfig:
             )
 
         self._verify_sampling_replay_config()
+        if (
+            self.model_config is not None
+            and self.model_config.enable_return_routed_experts
+        ):
+            if self.model_config.architecture != "Rwkv7sForCausalLM":
+                raise ValueError("Returning routed experts requires RWKV-7S")
+            if (
+                self.parallel_config.pipeline_parallel_size != 1
+                or self.parallel_config.use_ubatching
+            ):
+                raise ValueError(
+                    "Returning routed experts requires PP=1 and no microbatching"
+                )
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (

@@ -105,6 +105,14 @@ def _process_inputs_with_max_model_len(
     )
 
 
+@pytest.mark.parametrize("start", [-1, 4, True, 1.5])
+def test_routed_experts_start_must_be_an_integer_in_the_prompt(start):
+    with pytest.raises(IRWKVValidationError, match="routed_experts_prompt_start"):
+        _process_inputs_with_max_model_len(
+            SamplingParams(routed_experts_prompt_start=start)
+        )
+
+
 def test_unset_max_tokens_rejects_oversized_min_tokens():
     """Reject min_tokens that only becomes invalid after max_tokens is filled."""
     params = SamplingParams(max_tokens=None, min_tokens=2147483648)

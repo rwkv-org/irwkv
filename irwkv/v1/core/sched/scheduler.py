@@ -1867,8 +1867,16 @@ class Scheduler(SchedulerInterface):
                         self.kv_cache_manager.estimate_cached_tokens(request)
                     )
 
-            # Extract sample logprobs before stop handling can replace the
+            # Extract per-token outputs before stop handling can replace the
             # sampling parameters for a streaming continuation.
+            routed_experts = None
+            if model_runner_output.routed_experts is not None:
+                routed_experts = request.take_routed_experts(
+                    model_runner_output.routed_experts,
+                    req_index,
+                    len(new_token_ids),
+                    len(drafts) if drafts else 0,
+                )
             if (
                 request.sampling_params is not None
                 and request.sampling_params.num_logprobs is not None
@@ -1923,6 +1931,7 @@ class Scheduler(SchedulerInterface):
                         finish_reason=finish_reason,
                         new_logprobs=new_logprobs,
                         new_sampling_mask=new_sampling_mask,
+                        routed_experts=routed_experts,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         stop_reason=request.stop_reason,
@@ -2217,6 +2226,9 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if self.irwkv_config.model_config.enable_return_routed_experts:
+                # Cached recurrent states do not contain the prefix's routes.
+                request.skip_reading_prefix_cache = True
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)

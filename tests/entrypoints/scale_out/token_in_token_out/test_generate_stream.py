@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
+import pybase64
 import pytest
 
 from irwkv.config.multimodal import MultiModalConfig
@@ -1112,6 +1114,36 @@ def _text_request(**kwargs) -> GenerateRequest:
     return GenerateRequest(
         token_ids=[1, 2, 3], model=MODEL_NAME, output_mode="text", **kwargs
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expert", "dtype"), [(255, "uint8"), (256, "int16")])
+async def test_generate_packs_routed_experts_in_token_layer_topk_order(expert, dtype):
+    engine = _mock_engine()
+    routes = np.array([[[expert, 1], [2, 3]], [[4, 5], [6, 7]]], dtype=np.int16)
+
+    async def generate(prompt, params, *args, **kwargs):
+        assert params.routed_experts_prompt_start == 1
+        result = _make_request_output(
+            "req", [10], finish_reason="length", finished=True
+        )
+        result.outputs[0].routed_experts = routes
+        yield result
+
+    engine.generate = generate
+    response = await _build_serving_tokens(engine).serve_tokens(
+        GenerateRequest(
+            token_ids=[1, 2, 3],
+            sampling_params={"routed_experts_prompt_start": 1, "max_tokens": 1},
+            model=MODEL_NAME,
+        )
+    )
+    assert isinstance(response, GenerateTokensResponse)
+    assert '"routed_experts":{"data":"' in response.model_dump_json()
+    packed = response.model_dump(mode="json")["choices"][0]["routed_experts"]
+    assert packed["dtype"] == dtype
+    decoded = np.frombuffer(pybase64.b64decode(packed["data"]), dtype=dtype)
+    np.testing.assert_array_equal(decoded.reshape(packed["shape"]), routes)
 
 
 @pytest.mark.asyncio
