@@ -203,16 +203,11 @@ class TestWireTypes:
         with pytest.raises(ValueError, match=r"parameter 'w'.*dtype"):
             engine.init_transfer_engine(self._init_info(dtype_names=[dtype_name]))
 
-    def _init_32_to_4_plan(self, monkeypatch, destination):
+    def _mock_m2n(self, monkeypatch):
         m2n = Mock()
         m2n.Handle.create.return_value = object()
         monkeypatch.setattr(
             "irwkv.distributed.weight_transfer.m2n_engine.import_m2n", lambda: m2n
-        )
-        monkeypatch.setattr(
-            "irwkv.distributed.weight_transfer.m2n_engine."
-            "resolve_parameter_destinations",
-            lambda *args, **kwargs: [destination],
         )
         monkeypatch.setattr(
             "irwkv.distributed.weight_transfer.m2n_engine.worker_init_process_group",
@@ -224,6 +219,13 @@ class TestWireTypes:
             lambda *args: args[2],
         )
 
+    def _init_32_to_4_plan(self, monkeypatch, destination):
+        self._mock_m2n(monkeypatch)
+        monkeypatch.setattr(
+            "irwkv.distributed.weight_transfer.m2n_engine."
+            "resolve_parameter_destinations",
+            lambda *args, **kwargs: [destination],
+        )
         engine = object.__new__(M2NWeightTransferEngine)
         engine.parallel_config = Mock(pipeline_parallel_size=1)
         engine.model_config = Mock(quantization=None)
@@ -279,11 +281,9 @@ class TestWireTypes:
 
         model = CoupledModel()
         direct = torch.zeros(1)
-        engine = object.__new__(M2NWeightTransferEngine)
+        engine = M2NWeightTransferEngine(Mock(), Mock(), torch.device("cpu"), model)
         engine._handle = object()
         engine.model_update_group = object()
-        engine.device = torch.device("cpu")
-        engine.model = model
         engine._index = {"pair.weight": 0, "direct": 1, "pair.scale": 2}
         engine._metas = [
             M2NParamMeta(name, torch.float32, (1,), REPLICATED)
@@ -317,6 +317,84 @@ class TestWireTypes:
         assert direct.item() == 2
         assert reshard_order == ["pair.weight", "direct", "pair.scale"]
         assert stream.synchronize.call_count == 2
+
+    @pytest.mark.parametrize("reload_base", [False, True])
+    def test_merge_lora_after_last_reshard(self, monkeypatch, reload_base):
+        from irwkv.config import set_current_irwkv_config
+        from irwkv.distributed import parallel_state
+        from irwkv.model_executor.model_loader.reload import (
+            record_metadata_for_reloading,
+        )
+        from irwkv.model_executor.model_loader.utils import (
+            process_weights_after_loading,
+        )
+        from irwkv.model_executor.models.rwkv7s import Rwkv7sForCausalLM
+
+        # Exercise the real LM head and its loaders without constructing the decoder.
+        monkeypatch.setattr(parallel_state, "_TP", Mock(rank_in_group=0, world_size=1))
+        monkeypatch.setattr(
+            parallel_state, "_PP", Mock(is_first_rank=False, is_last_rank=True)
+        )
+        monkeypatch.setattr(Rwkv7sForCausalLM, "model_cls", Mock())
+        config = Mock()
+        config.model_config.hf_config = Mock(
+            architecture_version="rwkv7s",
+            vocab_size=64,
+            hidden_size=64,
+            rwkv_lora=dict(
+                target_modules=["lm_head"], r=1, lora_alpha=1, use_nora=False
+            ),
+        )
+        config.kernel_config.linear_backend = "auto"
+        config.parallel_config.pipeline_parallel_size = 1
+        with set_current_irwkv_config(config):
+            model = Rwkv7sForCausalLM(irwkv_config=config)
+        record_metadata_for_reloading(model)
+        head = model.lm_head
+        head.weight.fill_(1)
+        process_weights_after_loading(model, config.model_config, torch.device("cpu"))
+        merged = head.merged_weight
+
+        # The adapter factors resolve directly. The head base uses its own loader.
+        values = {"lm_head.lora_A.weight": 2, "lm_head.lora_B.weight": 3}
+        if reload_base:
+            values["lm_head.weight"] = 4
+        engine = M2NWeightTransferEngine(Mock(), config, torch.device("cpu"), model)
+        self._mock_m2n(monkeypatch)
+        params = [model.get_parameter(name) for name in values]
+        engine.init_transfer_engine(
+            self._init_info(
+                names=list(values),
+                dtype_names=[str(p.dtype).removeprefix("torch.") for p in params],
+                shapes=[list(p.shape) for p in params],
+                src_placements=[None] * len(values),
+            )
+        )
+        monkeypatch.setattr(
+            "irwkv.distributed.weight_transfer.m2n_engine.comm_ptr", lambda group: 0
+        )
+        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+        def reshard(comm, stream, meta, placements, buffer):
+            buffer.fill_(values[meta.name])
+
+        engine._reshard = reshard
+
+        base = 4 if reload_base else 1
+        # The second round updates only A, even with a mixed destination plan.
+        for names, a in [(reversed(values), 2), (["lm_head.lora_A.weight"], 5)]:
+            values["lm_head.lora_A.weight"] = a
+            version = merged._version
+            engine.start_weight_update()
+            for name in names:
+                engine.receive_weights(M2NWeightTransferUpdateInfo(names=[name]))
+            assert merged._version == version
+            engine.finish_weight_update()
+
+            assert torch.all(head.weight == base)
+            assert torch.all(merged == base + a * 3)
+            assert head.merged_weight.data_ptr() == merged.data_ptr()
+            assert merged._version == version + 1
 
     def test_trainer_rank_must_be_a_trainer_rank(self):
         """A trainer rank must fall within the trainer portion of the group."""

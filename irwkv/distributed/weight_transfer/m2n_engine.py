@@ -188,6 +188,7 @@ class M2NWeightTransferEngine(
         self._parameter_destinations: list[M2NDestination] = []
         self._index: dict[str, int] = {}
         self._uses_load_weights = False
+        self._loaded_weights: set[str] | None = None
 
     def init_transfer_engine(self, init_info: M2NWeightTransferInitInfo) -> None:
         """Join the trainer's communicator and rebuild the transfer plan.
@@ -317,25 +318,43 @@ class M2NWeightTransferEngine(
         )
 
     def start_weight_update(self) -> None:
-        """Set up layerwise reloading, but only if some parameter needs it.
-
-        Directly-resharded parameters are written in place and never go through
-        `load_weights`, so a plan with no fallback entries has nothing to
-        reload.
-        """
+        """Track direct writes across chunks when the model has merged adapters."""
+        merged_lora = getattr(self.model, "_merged_lora_layers", None)
         if not self._uses_load_weights:
+            self._loaded_weights = set() if merged_lora else None
             return
-        from irwkv.model_executor.model_loader.reload import initialize_layerwise_reload
 
-        initialize_layerwise_reload(self.model)
+        from irwkv.model_executor.model_loader.reload import (
+            initialize_layerwise_reload,
+            start_reload,
+        )
+
+        if merged_lora:
+            # A base and its factors may take different paths. Record direct
+            # writes alongside checkpoint loads for a single post-load merge.
+            start_reload(self.model)
+            self._loaded_weights = self.model._reload_names
+        else:
+            initialize_layerwise_reload(self.model)
 
     def finish_weight_update(self) -> None:
-        """Finalize layerwise reloading when the plan uses fallback entries."""
+        """Refresh affected execution weights after all reshards have landed."""
+        loaded_weights = self._loaded_weights
+        self._loaded_weights = None
         if not self._uses_load_weights:
+            if loaded_weights:
+                self.model.merge_lora_weights(loaded_weights)
             return
-        from irwkv.model_executor.model_loader.reload import finalize_layerwise_reload
 
-        finalize_layerwise_reload(self.model, self.model_config)
+        from irwkv.model_executor.model_loader.reload import (
+            finalize_layerwise_reload,
+            finish_reload,
+        )
+
+        if loaded_weights is not None:
+            finish_reload(self.model, self.model_config, self.device)
+        else:
+            finalize_layerwise_reload(self.model, self.model_config)
 
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Receive each requested parameter using its initialization-time plan."""
@@ -378,6 +397,8 @@ class M2NWeightTransferEngine(
                     # has to have landed before it runs.
                     stream.synchronize()
                     yield name, buffer
+                elif self._loaded_weights is not None:
+                    self._loaded_weights.add(destination.name)
 
         has_fallback = any(
             self._parameter_destinations[index].tensor is None for _, index in requested
