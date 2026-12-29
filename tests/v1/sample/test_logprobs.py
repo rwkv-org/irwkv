@@ -11,7 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from irwkv import SamplingParams
 from irwkv.exceptions import IRWKVValidationError
 from irwkv.platforms import current_platform
-from tests.utils import large_gpu_mark
+from irwkv.utils.mem_constants import GB_bytes
 
 
 def _model_config(vocab_size: int = 10, max_logprobs: int = 20):
@@ -423,7 +423,6 @@ class TestCorrectDecodedToken:
         assert result == " \u201c"
 
 
-@large_gpu_mark(min_gb=24)
 def test_token_logprobs_large_batch_int64_row_offset():
     """Regression: logprob kernel row offset (row * vocab_size) must use int64.
 
@@ -443,7 +442,11 @@ def test_token_logprobs_large_batch_int64_row_offset():
     batch_size = 2**31 // vocab_size + 64  # batch_size * vocab_size > 2**31
     # logits (the large input) plus small logprob/rank outputs; ~1 GB headroom.
     required_bytes = batch_size * vocab_size * 4 + (1 << 30)
-    if torch.accelerator.get_memory_info()[0] < required_bytes:
+    # NVML cannot report total memory on unified-memory GPUs such as GB10.
+    free_bytes, total_bytes = torch.accelerator.get_memory_info()
+    if total_bytes < 24 * GB_bytes:
+        pytest.skip("needs at least 24 GB of total GPU memory")
+    if free_bytes < required_bytes:
         pytest.skip(f"needs ~{required_bytes / 1e9:.0f} GB of free GPU memory")
 
     logits = torch.randn(batch_size, vocab_size, device=device, dtype=torch.float32)

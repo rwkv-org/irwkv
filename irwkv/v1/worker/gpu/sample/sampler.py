@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -10,6 +11,8 @@ import irwkv.envs as envs
 from irwkv.config import IrwkvConfig
 from irwkv.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from irwkv.sampling_params import SamplingParams
+from irwkv.utils.torch_utils import async_tensor_h2d
+from irwkv.v1.outputs import LogprobsTensors
 from irwkv.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
@@ -39,9 +42,41 @@ from irwkv.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from irwkv.v1.worker.gpu.states import RequestState
 
 
-class Sampler:
-    _processed_logprobs_are_normalized = False
+class RawGrammarLogits(NamedTuple):
+    # Sorted offsets of scored grammar requests in the full logits tensor.
+    rows: np.ndarray
+    logits: torch.Tensor
 
+    def restore(
+        self,
+        scores: torch.Tensor,
+        *,
+        offset: int = 0,
+        score_rows: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        """Restore masked rows after sampling and before ranking or normalization."""
+        rows, raw = self
+        if score_rows is not None:
+            # RAPID compacts active requests with scores in batch order.
+            if len(rows) == len(score_rows):
+                return raw
+            rows = np.searchsorted(score_rows, rows)
+        else:
+            # Verification chunks contain whole requests and their drafts.
+            lo, hi = rows.searchsorted((offset, offset + len(scores)))
+            if lo == hi:
+                return scores
+            if hi - lo == len(scores):
+                return raw[lo:hi]
+            rows, raw = rows[lo:hi] - offset, raw[lo:hi]
+        if rows[-1] - rows[0] + 1 == len(rows):
+            scores[rows[0] : rows[-1] + 1].copy_(raw)
+        else:
+            scores.index_copy_(0, async_tensor_h2d(rows, device=scores.device), raw)
+        return scores
+
+
+class Sampler:
     def __init__(
         self,
         irwkv_config: IrwkvConfig,
@@ -84,6 +119,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self._needs_logprobs = np.zeros(max_num_reqs, dtype=bool)
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
             not return_sampling_mask and flashinfer_sampler_supported()
@@ -101,6 +137,7 @@ class Sampler:
         for processor in self.logits_processors:
             needs_processing |= processor.add_request(req_idx, sampling_params)
         self.needs_logits_processing[req_idx] = needs_processing
+        self._needs_logprobs[req_idx] = sampling_params.num_logprobs is not None
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -131,10 +168,40 @@ class Sampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
+    def save_raw_grammar_logits(
+        self, logits: torch.Tensor, batch: InputBatch, grammar_req_ids: list[str]
+    ) -> RawGrammarLogits | None:
+        if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+            return None
+        needs_scores = self._needs_logprobs[batch.idx_mapping_np]
+        if not np.any(needs_scores):
+            return None
+
+        # Structured requests have no drafts. Earlier requests can have several.
+        grammar_ids = set(grammar_req_ids)
+        rows = np.array(
+            [
+                batch.cu_num_logits_np[i]
+                for i in np.flatnonzero(needs_scores)
+                if batch.req_ids[i] in grammar_ids
+            ],
+            dtype=np.int64,
+        )
+        if not rows.size:
+            return None
+        raw = (
+            logits[rows[0] : rows[-1] + 1].clone()
+            if rows[-1] - rows[0] + 1 == len(rows)
+            else logits.index_select(0, async_tensor_h2d(rows, device=logits.device))
+        )
+        return RawGrammarLogits(rows, raw)
+
     def __call__(
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
+        *,
+        raw_grammar: RawGrammarLogits | None = None,
     ) -> SamplerOutput:
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
@@ -172,6 +239,8 @@ class Sampler:
             num_logprobs, max_per_req_token_ids = logprobs_dims
             if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
                 logits = processed_logits
+            elif raw_grammar is not None:
+                logits = raw_grammar.restore(logits)
             expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
             cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
             logprobs_tensors = compute_topk_scores(
@@ -183,14 +252,22 @@ class Sampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
-                already_normalized=(
-                    self._processed_logprobs_are_normalized
-                    and self.logprobs_mode == "processed_logprobs"
-                ),
             )
         else:
             logprobs_tensors = None
 
+        return self._get_sampler_output(
+            input_batch, sampled, logprobs_tensors, num_nans, processed_logits
+        )
+
+    def _get_sampler_output(
+        self,
+        input_batch: InputBatch,
+        sampled: torch.Tensor,
+        logprobs_tensors: LogprobsTensors | None = None,
+        num_nans: torch.Tensor | None = None,
+        processed_logits: torch.Tensor | None = None,
+    ) -> SamplerOutput:
         # 1 sampled token per request, except chunked-prefill requests
         # (seq_len < prefill_len) which aren't done prefilling and produce no
         # output token. num_rejected is always 0 here (one logit per request).
@@ -204,8 +281,11 @@ class Sampler:
 
         sampling_mask_tensors = None
         if self.return_sampling_mask:
+            assert processed_logits is not None
             # Size by the validated top_k batch max; wider supports use the bitmask.
-            max_num_kept = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
+            max_num_kept = int(
+                np.max(self.sampling_states.top_k.np[input_batch.idx_mapping_np])
+            )
             sampling_mask_tensors = SamplingMaskTensors.from_logits(
                 processed_logits,
                 input_batch.cu_num_logits,

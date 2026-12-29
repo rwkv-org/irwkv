@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native RWKV-7 inference backed exclusively by FlashRWKV2."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from functools import cache
 from itertools import islice
 from typing import Any, Protocol
@@ -50,7 +50,7 @@ from .utils import (
     maybe_prefix,
 )
 
-_FLASHRWKV2_VERSION = "0.2.0a11"
+_FLASHRWKV2_VERSION = "0.2.0a12"
 
 
 class _FlashRWKVStateHandle(Protocol):
@@ -85,6 +85,7 @@ _FLASHRWKV2_APIS = (
     "prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_fp16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_metadata",
+    "pretrain_cmix_shared_experts_bf16",
     "setup_sampling_states",
 )
 
@@ -165,9 +166,13 @@ def _add_lora(layer: nn.Module, config: Any, target: str, prefix: str) -> None:
     layer.use_nora = lora["use_nora"]
 
 
+def _projection_weight(layer: Any) -> torch.Tensor:
+    return getattr(layer, "merged_weight", layer.weight)
+
+
 def _lora_kwargs(layer: Any, prefix: str) -> dict[str, Any]:
     """FlashRWKV2 keyword arguments for the raw adapter of one projection."""
-    if not hasattr(layer, "lora_A"):
+    if not hasattr(layer, "lora_A") or hasattr(layer, "merged_weight"):
         return {}
     return {
         f"{prefix}lora_a": layer.lora_A.weight,
@@ -757,7 +762,7 @@ class RwkvAttention(nn.Module):
         prepare = flashrwkv2.infer_tmix_wkv_prepare_forward_varlen
         readout = flashrwkv2.infer_tmix_readout_forward_varlen
         scales = {}
-        output_args: tuple[torch.Tensor, ...] = (self.o_proj.weight,)
+        output_args: tuple[torch.Tensor, ...] = (_projection_weight(self.o_proj),)
         if self.fp8:
             # Token capacity is fixed for each CUDA graph.
             mode = "wfp8e4m3_abf16" if xr.shape[0] <= 32 else "wfp8e4m3_afp8e4m3"
@@ -780,9 +785,9 @@ class RwkvAttention(nn.Module):
                 xv,
                 xa,
                 xg,
-                self.r_proj.weight,
-                self.k_proj.weight,
-                self.v_proj.weight,
+                _projection_weight(self.r_proj),
+                _projection_weight(self.k_proj),
+                _projection_weight(self.v_proj),
                 self.w1_canonical,
                 self.a1_canonical,
                 self.g1_canonical,
@@ -1156,6 +1161,7 @@ class RwkvForCausalLM(
     SupportsMambaPrefixCaching,
 ):
     model_cls = RwkvModel
+    _merged_lora_layers: dict[str, Any] | None = None
 
     def __init__(self, *, irwkv_config: IrwkvConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1181,6 +1187,16 @@ class RwkvForCausalLM(
         )
         self._reload_names: set[str] = set()
         self._weights_processed = False
+        lora = getattr(config, "rwkv_lora", None)
+        if config.architecture_version == "rwkv7s" and lora is not None:
+            self._merged_lora_layers = {}
+            for name, layer in self.named_modules():
+                if not hasattr(layer, "lora_A") or layer.weight.dtype != torch.bfloat16:
+                    continue
+                layer.register_buffer(
+                    "merged_weight", layer.weight.new_empty(0), persistent=False
+                )
+                self._merged_lora_layers[name] = layer
         self._quantized_weights = {
             name: (
                 param.dtype,
@@ -1217,7 +1233,9 @@ class RwkvForCausalLM(
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         logits = _load_flashrwkv2().infer_head_linear_all_forward_varlen(
-            hidden_states, self.lm_head.weight, **_lora_kwargs(self.lm_head, "")
+            hidden_states,
+            _projection_weight(self.lm_head),
+            **_lora_kwargs(self.lm_head, ""),
         )
         return self.logits_processor(
             self.lm_head, logits[..., : self.config.vocab_size]
@@ -1245,6 +1263,8 @@ class RwkvForCausalLM(
             self._reload_names.update(loaded)
         else:
             self._verify_quantized_weights(loaded)
+            if self._weights_processed:
+                self.merge_lora_weights(loaded)
         return loaded
 
     @torch.no_grad()
@@ -1308,6 +1328,34 @@ class RwkvForCausalLM(
     def abort_reload(self) -> None:
         self._reload_names.clear()
 
+    @torch.no_grad()
+    def merge_lora_weights(
+        self, loaded: set[str] | None = None, *, active: Collection[str] | None = None
+    ) -> None:
+        """Refresh RWKV-7S execution weights from the unmodified checkpoint bases."""
+        if self._merged_lora_layers is None:
+            return
+        for name, layer in self._merged_lora_layers.items():
+            if loaded is not None and not any(
+                f"{name}.{suffix}" in loaded
+                for suffix in ("weight", "lora_A.weight", "lora_B.weight")
+            ):
+                continue
+            weight = layer.weight
+            if active is not None and name not in active:
+                layer.merged_weight.copy_(weight)
+                continue
+            with torch.autocast(weight.device.type, enabled=False):
+                a = layer.lora_A.weight.float()
+                if layer.use_nora:
+                    a = a / (a.norm(dim=-2, keepdim=True) + 1e-6)
+                b = layer.lora_B.weight.float()
+                merged = (b @ a).mul_(layer.lora_scale).add_(weight).to(weight.dtype)
+            if layer.merged_weight.numel():
+                layer.merged_weight.copy_(merged)
+            else:
+                layer.merged_weight = merged
+
     def process_weights_after_loading(self) -> None:
         embedding_name = "model.embed_tokens.weight"
         loaded = self._reload_names if self._weights_processed else None
@@ -1330,6 +1378,7 @@ class RwkvForCausalLM(
             self.model.process_weights_after_loading(
                 include_embedding=loaded is None or embedding_name in loaded
             )
+            self.merge_lora_weights(loaded)
         finally:
             self._reload_names.clear()
         self._weights_processed = True
@@ -1347,4 +1396,5 @@ class RwkvForCausalLM(
                     )
             else:
                 self.model._process_embedding_norm()
+        self.merge_lora_weights()
         self._weights_processed = True

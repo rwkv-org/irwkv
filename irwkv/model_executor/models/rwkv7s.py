@@ -131,6 +131,7 @@ class Rwkv7sStateLayer(RwkvStateLayer):
 class Rwkv7sMLP(nn.Module):
     def __init__(self, hidden: int, intermediate: int, *, fp8: bool = False) -> None:
         super().__init__()
+        self.fp8 = fp8
         if fp8:
             self.up_proj = RwkvFp8Linear(hidden, intermediate)
             self.down_proj = RwkvFp8Linear(intermediate, hidden)
@@ -139,7 +140,11 @@ class Rwkv7sMLP(nn.Module):
             self.down_proj = nn.Linear(intermediate, hidden, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.up_proj(hidden_states).relu().square())
+        if self.fp8:
+            return self.down_proj(self.up_proj(hidden_states).relu().square())
+        return _load_flashrwkv2().pretrain_cmix_shared_experts_bf16(
+            hidden_states, self.up_proj.weight, self.down_proj.weight
+        )
 
 
 class Rwkv7sTopkRouter(nn.Module):
@@ -169,6 +174,8 @@ class Rwkv7sExperts(nn.Module):
         intermediate = config.moe_intermediate_size
         self.precision = precision
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
+        # Consume each projection before the transfer buffer is reused.
+        self._load_weights_in_place = True
         for name, rows, cols in (
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
@@ -203,14 +210,15 @@ class Rwkv7sExperts(nn.Module):
                         },
                     )
                     self.register_buffer(f"{name}{suffix}", buffer)
-                self._load_weights_in_place = True
             else:
-                self.register_parameter(
-                    name,
-                    nn.Parameter(
-                        torch.empty(experts, rows, cols, dtype=torch.bfloat16)
-                    ),
-                )
+                if self.expert_weight_only:
+                    # Expose the checkpoint shape over cuTile's native storage.
+                    weight = torch.empty(
+                        (experts, cols, rows), dtype=torch.bfloat16
+                    ).transpose(1, 2)
+                else:
+                    weight = torch.empty(experts, rows, cols, dtype=torch.bfloat16)
+                self.register_parameter(name, nn.Parameter(weight))
 
     def forward(
         self,
@@ -383,7 +391,6 @@ class Rwkv7sModel(RwkvModel):
             "residual",
             "v_first",
             "prelude_hidden",
-            "prelude_residual",
             *(f"aux_{i}" for i in dict.fromkeys(layers)),
         ]
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
@@ -400,14 +407,13 @@ class Rwkv7sModel(RwkvModel):
             hidden_states = self._embed(input_ids, inputs_embeds)
             residual = torch.zeros_like(hidden_states)
             v_first = None
-            prelude_hidden, prelude_residual = hidden_states, residual
+            prelude_hidden = hidden_states
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
             v_first = intermediate_tensors["v_first"]
             prelude_hidden = intermediate_tensors["prelude_hidden"]
-            prelude_residual = intermediate_tensors["prelude_residual"]
 
         metadata = get_rwkv_metadata()
         rosa_tokens = None
@@ -429,6 +435,7 @@ class Rwkv7sModel(RwkvModel):
             }
         loop_start = self.config.loop_layer_index_start
         loop_mid = (loop_start + self.config.loop_layer_index_end) // 2
+        output_layers = (loop_start - 1, loop_mid - 1, *self.aux_hidden_state_layers)
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer), self.start_layer
         ):
@@ -447,18 +454,21 @@ class Rwkv7sModel(RwkvModel):
                 input_ids,
                 rosa_tokens,
             )
+            if idx not in output_layers:
+                continue
+
+            # Packed training rounds each block output to BF16 before the gate.
+            summed = hidden_states + residual
             if idx in self.aux_hidden_state_layers:
-                aux_hidden_states[idx] = hidden_states + residual
+                aux_hidden_states[idx] = summed
             if idx == loop_start - 1:
-                prelude_hidden, prelude_residual = hidden_states, residual
+                prelude_hidden = summed
             elif idx == loop_mid - 1:
-                delta = (hidden_states.float() + residual.float()) - (
-                    prelude_hidden.float() + prelude_residual.float()
-                )
-                hidden_states = prelude_hidden + (delta * self.loop_gate).to(
-                    prelude_hidden.dtype
-                )
-                residual = prelude_residual
+                delta = summed.float() - prelude_hidden.float()
+                # The next fused post-norm adds the BF16 update to the prelude.
+                hidden_states = (delta * self.loop_gate).to(prelude_hidden.dtype)
+                residual = prelude_hidden
+                del summed, delta
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -467,7 +477,6 @@ class Rwkv7sModel(RwkvModel):
                     "residual": residual,
                     "v_first": v_first,
                     "prelude_hidden": prelude_hidden,
-                    "prelude_residual": prelude_residual,
                     **{
                         f"aux_{idx}": aux_hidden_states.get(idx, hidden_states)
                         for idx in self.aux_hidden_state_layers

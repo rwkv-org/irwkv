@@ -15,7 +15,7 @@ class Logprob:
 
     Attributes:
         logprob: The logprob of chosen token
-        rank: The vocab rank of chosen token (>=1)
+        rank: The vocab rank (>=1), or None for unranked custom token IDs.
         decoded_token: The decoded chosen token index
 
     """
@@ -75,7 +75,7 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         self,
         token_ids: list[int],
         logprobs: list[float],
-        ranks: itertools.chain[int],
+        ranks: Iterable[int | None],
         decoded_tokens: Iterable[str | None],
     ) -> None:
         """Appends logprobs for the next position without creating
@@ -182,15 +182,23 @@ def append_logprobs_for_next_position(
     decoded_tokens: Iterable[str | None],
     rank: int,
     num_logprobs: int,
+    *,
+    has_logprob_token_ids: bool = False,
 ) -> None:
     """Appends logprobs for the next position."""
     if num_logprobs == -1:
         num_logprobs = len(logprobs)
-    # We do not need a special case for the sampled token
-    # being in the topk, since inserting duplicated data
-    # into a dictionary twice is the same as doing it once.
-    topk_ranks = range(1, num_logprobs + 1)
-    ranks = itertools.chain((rank,), topk_ranks)
+    ranks: Iterable[int | None]
+    if has_logprob_token_ids:
+        # Custom IDs follow request order. Only the sampled ID has a known
+        # vocab rank, including when it appears again in the requested IDs.
+        sampled_token_id = token_ids[0]
+        ranks = (
+            rank if token_id == sampled_token_id else None
+            for token_id in itertools.islice(token_ids, num_logprobs + 1)
+        )
+    else:
+        ranks = itertools.chain((rank,), range(1, num_logprobs + 1))
 
     if isinstance(request_logprobs, FlatLogprobs):
         request_logprobs.append_fast(token_ids, logprobs, ranks, decoded_tokens)

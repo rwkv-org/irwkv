@@ -17,15 +17,19 @@ from irwkv.triton_utils import tl, triton
 from irwkv.utils.torch_utils import async_tensor_h2d
 from irwkv.v1.core.sched.output import NewRequestData
 from irwkv.v1.kv_cache_interface import KVCacheConfig
+from irwkv.v1.outputs import LogprobsTensors
 from irwkv.v1.worker.gpu.buffer_utils import UvaBackedTensor
-from irwkv.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
+from irwkv.v1.worker.gpu.input_batch import InputBatch
+from irwkv.v1.worker.gpu.metrics.logits import get_num_nans
 from irwkv.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from irwkv.v1.worker.gpu.model_states.default import DefaultModelState
 from irwkv.v1.worker.gpu.sample.bad_words import BadWordsState
 from irwkv.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from irwkv.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+from irwkv.v1.worker.gpu.sample.logprob import compute_topk_scores
 from irwkv.v1.worker.gpu.sample.output import SamplerOutput
-from irwkv.v1.worker.gpu.sample.sampler import Sampler
+from irwkv.v1.worker.gpu.sample.penalties import use_penalty
+from irwkv.v1.worker.gpu.sample.sampler import RawGrammarLogits, Sampler
 from irwkv.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculativeCudaGraph,
 )
@@ -107,8 +111,6 @@ class _RwkvSamplingGraph:
 class RwkvSampler(Sampler):
     """FlashRWKV2 Rapid-Sampling with state isolated by request slot."""
 
-    _processed_logprobs_are_normalized = True
-
     def __init__(
         self,
         sampler: Sampler,
@@ -144,7 +146,7 @@ class RwkvSampler(Sampler):
         self._new_requests: list[
             tuple[int, tuple[torch.Tensor, torch.Tensor] | None]
         ] = []
-        self._input_batch: InputBatch | None = None
+        self._canonical_sampling = np.zeros(max_num_reqs, dtype=bool)
         self._graph_cu_num_logits = UvaBackedTensor(max_num_reqs + 1, dtype=torch.int32)
         self._sampling_graphs: dict[int, _RwkvSamplingGraph] = {}
         if capture_graphs:
@@ -181,7 +183,7 @@ class RwkvSampler(Sampler):
         idx_mapping_np = input_batch.idx_mapping_np
         if (
             self.compute_nans
-            or self.get_logprobs_dims(idx_mapping_np) is not None
+            or np.any(self._needs_logprobs[idx_mapping_np])
             or np.any(self.needs_logits_processing[idx_mapping_np])
             or not self._sampling_graphs
         ):
@@ -266,20 +268,7 @@ class RwkvSampler(Sampler):
         else:
             sampled = sampled_active.new_zeros(num_reqs)
             sampled[active_rows] = sampled_active
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_batch.seq_lens.new_ones(num_reqs),
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.req_states.prefill_len.gpu,
-        )
-        return SamplerOutput(
-            sampled_token_ids=sampled.view(-1, 1),
-            logprobs_tensors=None,
-            num_nans=None,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-        )
+        return self._get_sampler_output(input_batch, sampled)
 
     def stage_request(self, req_idx: int, req_id: str) -> None:
         self._new_requests.append((req_idx, self._preserved_requests.pop(req_id, None)))
@@ -302,7 +291,16 @@ class RwkvSampler(Sampler):
             self._preserved_requests.pop(req_id, None)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
-        self.sampling_states.add_request(req_idx, sampling_params)
+        needs_sampling_params = self.sampling_states.add_request(
+            req_idx, sampling_params
+        )
+        self._needs_logprobs[req_idx] = sampling_params.num_logprobs is not None
+        # SamplingStates normalizes disabled top-k. Masks precede Rapid-Sampling.
+        self._canonical_sampling[req_idx] = (
+            not needs_sampling_params
+            and sampling_params.temperature == 1.0
+            and not use_penalty(sampling_params)
+        )
         self._logit_bias_state.add_request(req_idx, sampling_params)
         self._bad_words_state.add_request(req_idx, sampling_params)
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
@@ -349,9 +347,140 @@ class RwkvSampler(Sampler):
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
+        *,
+        raw_grammar: RawGrammarLogits | None = None,
     ) -> SamplerOutput:
-        self._input_batch = input_batch
-        return super().__call__(logits, input_batch)
+        if input_batch.expanded_idx_mapping.shape != input_batch.idx_mapping.shape:
+            raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
+
+        num_nans = get_num_nans(logits) if self.compute_nans else None
+        num_reqs = input_batch.num_reqs
+        finishes_prefill = (
+            input_batch.num_computed_prefill_tokens_np[:num_reqs]
+            + input_batch.num_scheduled_tokens[:num_reqs]
+            >= input_batch.prefill_len_np[:num_reqs]
+        )
+        active_rows_np = np.flatnonzero(finishes_prefill)
+        num_active = len(active_rows_np)
+        if num_active == 0:
+            sampled = logits.new_zeros(num_reqs, dtype=torch.int64)
+            return self._get_sampler_output(input_batch, sampled, num_nans=num_nans)
+
+        # RAPID's return_processed_logprobs applies to an entire launch. Group
+        # by score source on the host, then scatter only the selected scores.
+        num_rapid = 0
+        if self.logprobs_mode == "processed_logprobs":
+            active_slots_np = input_batch.idx_mapping_np[active_rows_np]
+            rapid = (
+                self._needs_logprobs[active_slots_np]
+                & ~self._canonical_sampling[active_slots_np]
+            )
+            num_rapid = int(np.count_nonzero(rapid))
+            if 0 < num_rapid < num_active:
+                active_rows_np = np.concatenate(
+                    (active_rows_np[rapid], active_rows_np[~rapid])
+                )
+
+        slots_np, rows, slots, slots_i64 = self._stage_active(
+            active_rows_np, input_batch.idx_mapping, input_batch.idx_mapping_np
+        )
+        sampled = None
+        logprobs = None
+        for start, end, use_rapid in (
+            (0, num_rapid, True),
+            (num_rapid, num_active, False),
+        ):
+            if start == end:
+                continue
+            batch = slice(start, end)
+            batch_rows, batch_rows_np = rows[batch], active_rows_np[batch]
+            batch_slots_np = slots_np[batch]
+            first, last = batch_rows_np[0], batch_rows_np[-1]
+            source = (
+                slice(first, last + 1)
+                if last - first + 1 == end - start
+                else batch_rows
+            )
+            all_grammar = raw_grammar is not None and len(
+                raw_grammar.rows
+            ) == np.count_nonzero(self._needs_logprobs[batch_slots_np])
+            indices = input_batch.logits_indices[source]
+            sampled_active, scores = self.sample(
+                logits[source],
+                slots_i64[batch],
+                slots[batch],
+                batch_slots_np,
+                input_batch.positions[indices],
+                input_batch.input_ids[indices],
+                input_batch.expanded_local_pos[source],
+                input_batch.seq_lens_cpu_upper_bound.numpy()[batch_rows_np],
+                return_logprobs=use_rapid,
+                preserve_logits=not all_grammar,
+            )
+            if end - start == num_reqs:
+                sampled = sampled_active
+            else:
+                if sampled is None:
+                    sampled = sampled_active.new_zeros(num_reqs)
+                sampled[batch_rows] = sampled_active
+            dims = self.get_logprobs_dims(batch_slots_np)
+            if dims is None:
+                continue
+
+            scored_slots = slots_i64[batch]
+            scored_tokens = sampled_active
+            needs_scores = self._needs_logprobs[batch_slots_np]
+            if not np.all(needs_scores):
+                # Keep unscored requests in the sampling launch. Compact only
+                # the rows needed by the normalization and ranking kernels.
+                selected = np.flatnonzero(needs_scores)
+                first, last = selected[0], selected[-1]
+                score_rows = (
+                    slice(first, last + 1)
+                    if last - first + 1 == len(selected)
+                    else async_tensor_h2d(selected, device=logits.device)
+                )
+                batch_rows = batch_rows[score_rows]
+                if not all_grammar:
+                    scores = scores[score_rows]
+                scored_tokens = sampled_active[score_rows]
+                scored_slots = scored_slots[score_rows]
+            if raw_grammar is not None:
+                scores = raw_grammar.restore(
+                    scores, score_rows=batch_rows_np[needs_scores]
+                )
+            result = compute_topk_scores(
+                scores,
+                dims[0],
+                scored_tokens,
+                logprob_token_ids_state=self.logprob_token_ids_state,
+                expanded_idx_mapping=scored_slots,
+                max_per_req_token_ids=dims[1],
+                logits_mode=self.logprobs_mode == "raw_logits",
+                already_normalized=use_rapid,
+            )
+            del scores
+            if result.logprobs.shape[0] == num_reqs:
+                logprobs = result
+            else:
+                if logprobs is None:
+                    all_dims = self.get_logprobs_dims(slots_np)
+                    assert all_dims is not None
+                    shape = (num_reqs, 1 + max(all_dims))
+                    logprobs = LogprobsTensors(
+                        sampled_active.new_zeros(shape),
+                        result.logprobs.new_full(shape, -torch.inf),
+                        sampled_active.new_zeros(num_reqs),
+                    )
+                width = result.logprobs.shape[1]
+                logprobs.logprob_token_ids[batch_rows, :width] = (
+                    result.logprob_token_ids
+                )
+                logprobs.logprobs[batch_rows, :width] = result.logprobs
+                logprobs.selected_token_ranks[batch_rows] = result.selected_token_ranks
+
+        assert sampled is not None
+        return self._get_sampler_output(input_batch, sampled, logprobs, num_nans)
 
     def _apply_logits_processors(
         self,
@@ -362,11 +491,17 @@ class RwkvSampler(Sampler):
         input_ids: torch.Tensor,
         local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        preserve_logits: bool,
     ) -> torch.Tensor:
         if not np.any(self.needs_logits_processing[slots_np]):
             return logits
 
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        if (
+            preserve_logits
+            and self.logprobs_mode != "processed_logprobs"
+            and np.any(self._needs_logprobs[slots_np])
+        ):
+            logits = logits.clone()
         ctx = LogitsContext(
             expanded_idx_mapping=slots,
             idx_mapping=slots,
@@ -392,80 +527,53 @@ class RwkvSampler(Sampler):
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        *,
+        preserve_logits: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return_processed_logprobs = (
             return_logprobs and self.logprobs_mode == "processed_logprobs"
         )
-        input_batch = self._input_batch
-        assert input_batch is not None
-        if expanded_idx_mapping.shape != idx_mapping.shape:
-            raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
-
-        num_reqs = input_batch.num_reqs
-        finishes_prefill = (
-            input_batch.num_computed_prefill_tokens_np[:num_reqs]
-            + input_batch.num_scheduled_tokens[:num_reqs]
-            >= input_batch.prefill_len_np[:num_reqs]
-        )
-        active_rows_np = np.flatnonzero(finishes_prefill)
-        num_active = len(active_rows_np)
-        if num_active == 0:
-            sampled = torch.zeros(num_reqs, dtype=torch.int64, device=logits.device)
-            scores = (
-                torch.full_like(logits, -torch.inf, dtype=torch.float32)
-                if return_processed_logprobs
-                else logits
-            )
-            return sampled, scores
-
-        active_slots_np = idx_mapping_np[active_rows_np]
-        self._active_rows.np[:num_active] = active_rows_np
-        self._active_slots.np[:num_active] = active_slots_np
-        active_rows = self._active_rows.copy_to_uva(num_active)
-        active_slots = self._active_slots.copy_to_uva(num_active)
-        active_slots_i64 = idx_mapping[active_rows]
-        active_logits = logits if num_active == num_reqs else logits[active_rows]
         active_logits = self._apply_logits_processors(
-            active_logits,
-            active_slots_i64,
-            active_slots_np,
-            pos[active_rows],
-            input_ids[active_rows],
-            expanded_local_pos[active_rows],
-            seq_lens_upper_bound_np[active_rows_np],
+            logits,
+            expanded_idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            preserve_logits,
         )
+        # RAPID's scalar defaults match canonical sampling. Avoid gathering
+        # six control tensors from UVA in the common rollout path.
+        controls = {}
+        if not np.all(self._canonical_sampling[idx_mapping_np]):
+            controls = {
+                "presence_penalty": self._presence_penalty.gpu[expanded_idx_mapping],
+                "frequency_penalty": self._frequency_penalty.gpu[expanded_idx_mapping],
+                "temperature": self.sampling_states.temperature.gpu[
+                    expanded_idx_mapping
+                ],
+                "top_k": self.sampling_states.top_k.gpu[expanded_idx_mapping],
+                "top_p": self.sampling_states.top_p.gpu[expanded_idx_mapping],
+                "min_p": self.sampling_states.min_p.gpu[expanded_idx_mapping],
+            }
         result = self._sample(
             active_logits,
             self._rapid_penalties,
             self._rapid_sampling_states,
-            active_slots,
-            presence_penalty=self._presence_penalty.gpu[active_slots_i64],
-            frequency_penalty=self._frequency_penalty.gpu[active_slots_i64],
-            penalty_decay=self._penalty_decay.gpu[active_slots_i64],
-            temperature=self.sampling_states.temperature.gpu[active_slots_i64],
-            top_k=self.sampling_states.top_k.gpu[active_slots_i64],
-            top_p=self.sampling_states.top_p.gpu[active_slots_i64],
-            min_p=self.sampling_states.min_p.gpu[active_slots_i64],
+            idx_mapping.int(),
+            penalty_decay=self._penalty_decay.gpu[expanded_idx_mapping],
             return_processed_logprobs=return_processed_logprobs,
+            **controls,
         )
         if return_processed_logprobs:
-            sampled_active, active_logprobs = result
-            if num_active == num_reqs:
-                scores = active_logprobs
-            else:
-                scores = active_logprobs.new_full(logits.shape, -torch.inf)
-                scores[active_rows] = active_logprobs
+            sampled, scores = result
         else:
-            sampled_active = result
-            scores = logits
-
-        sampled_active = sampled_active.to(torch.int64)
-        if num_active == num_reqs:
-            return sampled_active, scores
-
-        sampled = sampled_active.new_zeros(num_reqs)
-        sampled[active_rows] = sampled_active
-        return sampled, scores
+            sampled = result
+            scores = (
+                active_logits if self.logprobs_mode == "processed_logprobs" else logits
+            )
+        return sampled.to(torch.int64), scores
 
 
 @triton.jit
