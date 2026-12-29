@@ -2766,6 +2766,26 @@ def test_lm_format_enforcer_accepts_a_constrained_choice():
     assert not grammar.accept_tokens("request", [3])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_rwkv7s_shared_expert_matches_prefill_in_decode():
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sMLP
+    from irwkv.utils.torch_utils import set_default_torch_dtype
+
+    with (
+        torch.random.fork_rng(),
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        torch.manual_seed(42)
+        shared = Rwkv7sMLP(4096, 2048)
+        hidden = torch.randn(64, 4096)
+
+    prefill = shared(hidden)
+    decode = shared(hidden[:2])
+    torch.testing.assert_close(decode, prefill[:2], rtol=0, atol=0)
+
+
 def test_rwkv7s_fused_moe_empty_tokens():
     from irwkv.model_executor.layers.fused_moe import fused_moe
 
@@ -2954,8 +2974,9 @@ def test_rwkv_graph_and_checkpoint_reload(
     batch_size = num_tokens if decode else 1
     max_seqlen = 1 if decode else num_tokens
 
+    merged_lora = expert_weight_only and quantization == "nvfp4_mixed"
     lora = None
-    if expert_weight_only:
+    if expert_weight_only and not merged_lora:
         lora = {**_LORA, "target_modules": ["r_proj"], "use_nora": False}
 
     def make_model(quantization):
@@ -3118,6 +3139,15 @@ def test_rwkv_graph_and_checkpoint_reload(
             elif name.endswith((".experts.up_proj", ".experts.down_proj")):
                 updates[name] = weights[name] * -1.5
 
+    if merged_lora:
+        # Bridge adds the FP32 delta before rounding the merged matrix to BF16.
+        for name in updates:
+            base = weights[name]
+            *batch, rows, cols = base.shape
+            a = torch.randn(*batch, 4, cols, device=device, generator=generator)
+            b = torch.randn(*batch, rows, 4, device=device, generator=generator)
+            updates[name] = (base.float() + (b @ a) * 0.002).bfloat16()
+
     for name, tensor in model.named_buffers():
         if name.endswith(".gate.e_score_correction_bias"):
             assert tensor.dtype == torch.float32
@@ -3153,8 +3183,9 @@ def test_rwkv_graph_and_checkpoint_reload(
         if weight.dtype == torch.uint8:
             global_scale_name = f"{name}_global_scale"
             global_scale = runtime[global_scale_name]
-            expected_global = update.float().abs().amax(dim=(1, 2)) / (448.0 * 6.0)
-            torch.testing.assert_close(global_scale, expected_global)
+            amax = update.float().abs().amax(dim=(1, 2))
+            expected_global = ((448.0 * 6.0) / amax).reciprocal()
+            torch.testing.assert_close(global_scale, expected_global, rtol=0, atol=0)
             assert scale.dtype == torch.float8_e4m3fn
             assert scale.shape == (*update.shape[:-1], update.shape[-1] // 16)
             packed[global_scale_name] = global_scale.clone().unsqueeze(-1)
@@ -3185,6 +3216,19 @@ def test_rwkv_graph_and_checkpoint_reload(
     reference.get_rwkv_state_layer().warmup_live_metadata(metadata)
     assert_bf16_parity(online, logits(reference, metadata))
 
+    if merged_lora:
+        cold = make_model(quantization)
+        cold.load_weights((weights | updates).items())
+        cold.process_weights_after_loading()
+        reset(cold)
+        cold.get_rwkv_state_layer().warmup_live_metadata(metadata)
+        torch.testing.assert_close(online, logits(cold, metadata), rtol=0, atol=0)
+        checkpoint = tensors(cold)
+        for name in packed:
+            assert torch.equal(
+                runtime[name].view(torch.uint8), checkpoint[name].view(torch.uint8)
+            ), name
+
     reload({name: weights[name] for name in updates})
     # Load checkpoint scales before their weights and across separate batches.
     reload(
@@ -3199,7 +3243,8 @@ def test_rwkv_graph_and_checkpoint_reload(
         )
     reset(model)
     graph.replay()
-    torch.testing.assert_close(actual, online, rtol=0.005, atol=0.005)
+    tolerance = 0 if merged_lora else 0.005
+    torch.testing.assert_close(actual, online, rtol=tolerance, atol=tolerance)
 
 
 @pytest.fixture

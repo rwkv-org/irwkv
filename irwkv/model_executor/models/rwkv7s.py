@@ -131,6 +131,7 @@ class Rwkv7sStateLayer(RwkvStateLayer):
 class Rwkv7sMLP(nn.Module):
     def __init__(self, hidden: int, intermediate: int, *, fp8: bool = False) -> None:
         super().__init__()
+        self.fp8 = fp8
         if fp8:
             self.up_proj = RwkvFp8Linear(hidden, intermediate)
             self.down_proj = RwkvFp8Linear(intermediate, hidden)
@@ -139,7 +140,11 @@ class Rwkv7sMLP(nn.Module):
             self.down_proj = nn.Linear(intermediate, hidden, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.up_proj(hidden_states).relu().square())
+        if self.fp8:
+            return self.down_proj(self.up_proj(hidden_states).relu().square())
+        return _load_flashrwkv2().pretrain_cmix_shared_experts_bf16(
+            hidden_states, self.up_proj.weight, self.down_proj.weight
+        )
 
 
 class Rwkv7sTopkRouter(nn.Module):
