@@ -912,6 +912,13 @@ class RwkvFeedForward(nn.Module):
         )
 
 
+def _use_fp8_dense(config: Any, quantization: str | None) -> bool:
+    return quantization in ("fp8", "nvfp4_mixed") and not (
+        config.architecture_version == "rwkv7s"
+        and getattr(config, "expert_weight_only", False) is True
+    )
+
+
 class RwkvDecoderLayer(nn.Module):
     feed_forward_cls = RwkvFeedForward
 
@@ -924,7 +931,7 @@ class RwkvDecoderLayer(nn.Module):
             config,
             layer_idx,
             f"{prefix}.linear_attn",
-            fp8=quantization in ("fp8", "nvfp4_mixed"),
+            fp8=_use_fp8_dense(config, quantization),
         )
         self.mlp = self.feed_forward_cls(
             config, f"{prefix}.mlp", quantization=quantization
@@ -988,9 +995,8 @@ class RwkvModel(nn.Module):
         self.config = config
         self._fold_embedding_norm = not irwkv_config.model_config.enable_prompt_embeds
         quantization = getattr(irwkv_config.model_config, "quantization", None)
-        fp8 = quantization in ("fp8", "nvfp4_mixed")
-        if fp8:
-            _load_flashrwkv2(fp8)
+        if _use_fp8_dense(config, quantization):
+            _load_flashrwkv2(fp8=True)
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(

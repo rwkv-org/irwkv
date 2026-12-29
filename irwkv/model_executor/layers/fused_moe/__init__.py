@@ -111,6 +111,7 @@ def fused_moe(
     topk_ids: torch.Tensor,
     *,
     precision: str = "bf16",
+    expert_weight_only: bool = False,
     up_scale: torch.Tensor | None = None,
     down_scale: torch.Tensor | None = None,
     up_global_scale: torch.Tensor | None = None,
@@ -170,6 +171,12 @@ def fused_moe(
         torch.cuda.current_stream(hidden_states.device).cuda_stream,
     )
     if layer is None:
+        if expert_weight_only:
+            raise RuntimeError(
+                "RWKV-7S expert_weight_only requires FlashInfer cuTile FP8 W8A16 "
+                "MoE. Check GPU support and the tileiras compiler. "
+                "The W8A8 fallback is disabled."
+            )
         return _cutlass_fp8_moe(
             hidden_states,
             up_proj,
