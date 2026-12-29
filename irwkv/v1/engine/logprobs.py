@@ -42,6 +42,7 @@ class LogprobsProcessor:
     num_prompt_logprobs: int | None
     # [num_scored_rows, num_token_ids], set once on the final prefill chunk.
     prompt_token_id_logprobs: np.ndarray | None = None
+    has_logprob_token_ids: bool = False
 
     @classmethod
     def from_new_request(
@@ -68,6 +69,7 @@ class LogprobsProcessor:
             ),
             num_prompt_logprobs=num_prompt_logprobs,
             num_logprobs=num_logprobs,
+            has_logprob_token_ids=bool(sampling_params.logprob_token_ids),
         )
 
     def _update_sample_logprobs(self, logprobs_lists: LogprobsLists) -> None:
@@ -119,6 +121,7 @@ class LogprobsProcessor:
                 decoded_tokens,
                 rank,
                 self.num_logprobs,
+                has_logprob_token_ids=self.has_logprob_token_ids,
             )
 
     def _update_prompt_logprobs(
