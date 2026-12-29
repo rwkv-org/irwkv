@@ -388,7 +388,6 @@ class Rwkv7sModel(RwkvModel):
             "residual",
             "v_first",
             "prelude_hidden",
-            "prelude_residual",
             *(f"aux_{i}" for i in dict.fromkeys(layers)),
         ]
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
@@ -405,14 +404,13 @@ class Rwkv7sModel(RwkvModel):
             hidden_states = self._embed(input_ids, inputs_embeds)
             residual = torch.zeros_like(hidden_states)
             v_first = None
-            prelude_hidden, prelude_residual = hidden_states, residual
+            prelude_hidden = hidden_states
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
             v_first = intermediate_tensors["v_first"]
             prelude_hidden = intermediate_tensors["prelude_hidden"]
-            prelude_residual = intermediate_tensors["prelude_residual"]
 
         metadata = get_rwkv_metadata()
         rosa_tokens = None
@@ -434,6 +432,7 @@ class Rwkv7sModel(RwkvModel):
             }
         loop_start = self.config.loop_layer_index_start
         loop_mid = (loop_start + self.config.loop_layer_index_end) // 2
+        output_layers = (loop_start - 1, loop_mid - 1, *self.aux_hidden_state_layers)
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer), self.start_layer
         ):
@@ -452,18 +451,21 @@ class Rwkv7sModel(RwkvModel):
                 input_ids,
                 rosa_tokens,
             )
+            if idx not in output_layers:
+                continue
+
+            # Packed training rounds each block output to BF16 before the gate.
+            summed = hidden_states + residual
             if idx in self.aux_hidden_state_layers:
-                aux_hidden_states[idx] = hidden_states + residual
+                aux_hidden_states[idx] = summed
             if idx == loop_start - 1:
-                prelude_hidden, prelude_residual = hidden_states, residual
+                prelude_hidden = summed
             elif idx == loop_mid - 1:
-                delta = (hidden_states.float() + residual.float()) - (
-                    prelude_hidden.float() + prelude_residual.float()
-                )
-                hidden_states = prelude_hidden + (delta * self.loop_gate).to(
-                    prelude_hidden.dtype
-                )
-                residual = prelude_residual
+                delta = summed.float() - prelude_hidden.float()
+                # The next fused post-norm adds the BF16 update to the prelude.
+                hidden_states = (delta * self.loop_gate).to(prelude_hidden.dtype)
+                residual = prelude_hidden
+                del summed, delta
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -472,7 +474,6 @@ class Rwkv7sModel(RwkvModel):
                     "residual": residual,
                     "v_first": v_first,
                     "prelude_hidden": prelude_hidden,
-                    "prelude_residual": prelude_residual,
                     **{
                         f"aux_{idx}": aux_hidden_states.get(idx, hidden_states)
                         for idx in self.aux_hidden_state_layers

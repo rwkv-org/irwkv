@@ -2767,6 +2767,42 @@ def test_lm_format_enforcer_accepts_a_constrained_choice():
     assert not grammar.accept_tokens("request", [3])
 
 
+def test_rwkv7s_loop_gate_matches_packed_training_across_pp(monkeypatch):
+    from irwkv.model_executor.models import rwkv7s
+
+    pp = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(rwkv7s, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(rwkv7s, "get_rwkv_metadata", lambda: None)
+    model = object.__new__(rwkv7s.Rwkv7sModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        hidden_size=1, loop_layer_index_start=1, loop_layer_index_end=3
+    )
+    model.rwkv_state = SimpleNamespace(state_dtype=torch.float32)
+    model.loop_gate = torch.tensor([0.9], dtype=torch.float32)
+    model.set_aux_hidden_state_layers((0, 1))
+
+    # Both residual sums and their FP32 difference are sensitive to BF16 rounding.
+    x, r, y, s = torch.tensor([1, 1 / 256, -1, -5 / 512], dtype=torch.bfloat16).view(
+        4, 1, 1
+    )
+    model._embed = lambda *_: torch.zeros_like(x)
+    model.layers = [lambda *_: (x, r, x), lambda *_: (y, s, x)]
+    model.start_layer, model.end_layer = 0, 1
+    prelude = model(None, None, None)
+    pp.is_first_rank = False
+    model.start_layer, model.end_layer = 1, 2
+    gated = model(None, prelude, None)
+
+    before, after = x + r, y + s
+    delta = after.float() - before.float()
+    expected = before + (delta * model.loop_gate).bfloat16()
+    actual = gated["hidden_states"] + gated["residual"]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(gated["aux_0"], before, rtol=0, atol=0)
+    torch.testing.assert_close(gated["aux_1"], after, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @torch.inference_mode()
 def test_rwkv7s_shared_expert_matches_prefill_in_decode():
@@ -3311,8 +3347,9 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
             tokens = torch.tensor([prompt], device="cuda")
             for _ in range(4):
                 routes.clear()
+                cu_seqlens = tokens.new_tensor([0, tokens.size(1)], dtype=torch.int32)
                 new = (
-                    reference(tokens, use_cache=False)
+                    reference(tokens, cu_seq_lens_q=cu_seqlens)
                     .logits[:, -1]
                     .argmax(dim=-1, keepdim=True)
                 )
@@ -3713,7 +3750,7 @@ def test_rwkv7s_aux_hidden_states_match_hf(_single_rank, tiny_rwkv7s_checkpoint)
         mamba_ssm_cache_dtype="float32",
     ).create_engine_config()
     model = get_model(irwkv_config=config)
-    layers = (3, 0, 2)
+    layers = (3, 0, 1, 2)
     model.set_aux_hidden_state_layers(layers)
     cache = model.get_rwkv_state_layer()
     spec = cache.get_kv_cache_spec(config)
@@ -3744,7 +3781,9 @@ def test_rwkv7s_aux_hidden_states_match_hf(_single_rank, tiny_rwkv7s_checkpoint)
         tiny_rwkv7s_checkpoint, dtype=torch.bfloat16, device_map=device
     ).eval()
     expected = reference(
-        input_ids[None], use_cache=True, aux_hidden_state_layer_ids=layers
+        input_ids[None],
+        cu_seq_lens_q=metadata.cu_seqlens,
+        aux_hidden_state_layer_ids=layers,
     )
     torch.testing.assert_close(
         model.compute_logits(hidden), expected.logits[0], rtol=0.025, atol=0.02
