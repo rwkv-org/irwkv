@@ -348,6 +348,8 @@ class RwkvSampler(Sampler):
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
+        *,
+        raw_grammar: tuple[np.ndarray, torch.Tensor] | None = None,
     ) -> SamplerOutput:
         if input_batch.expanded_idx_mapping.shape != input_batch.idx_mapping.shape:
             raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
@@ -400,6 +402,9 @@ class RwkvSampler(Sampler):
                 if last - first + 1 == end - start
                 else batch_rows
             )
+            all_grammar = raw_grammar is not None and len(
+                raw_grammar[0]
+            ) == np.count_nonzero(self._needs_logprobs[batch_slots_np])
             indices = input_batch.logits_indices[source]
             sampled_active, scores = self.sample(
                 logits[source],
@@ -411,6 +416,7 @@ class RwkvSampler(Sampler):
                 input_batch.expanded_local_pos[source],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[batch_rows_np],
                 return_logprobs=use_rapid,
+                preserve_logits=not all_grammar,
             )
             if end - start == num_reqs:
                 sampled = sampled_active
@@ -436,9 +442,23 @@ class RwkvSampler(Sampler):
                     else async_tensor_h2d(selected, device=logits.device)
                 )
                 batch_rows = batch_rows[score_rows]
-                scores = scores[score_rows]
+                if not all_grammar:
+                    scores = scores[score_rows]
                 scored_tokens = sampled_active[score_rows]
                 scored_slots = scored_slots[score_rows]
+            if raw_grammar is not None:
+                # Raw modes use one launch in batch order. Restore only masked
+                # rows after sampling, accounting for prefill and score compaction.
+                grammar_rows, raw = raw_grammar
+                if all_grammar:
+                    scores = raw
+                else:
+                    positions = np.searchsorted(
+                        batch_rows_np[needs_scores], grammar_rows
+                    )
+                    scores.index_copy_(
+                        0, async_tensor_h2d(positions, device=logits.device), raw
+                    )
             result = compute_topk_scores(
                 scores,
                 dims[0],
@@ -481,12 +501,15 @@ class RwkvSampler(Sampler):
         input_ids: torch.Tensor,
         local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        preserve_logits: bool,
     ) -> torch.Tensor:
         if not np.any(self.needs_logits_processing[slots_np]):
             return logits
 
-        if self.logprobs_mode != "processed_logprobs" and np.any(
-            self._needs_logprobs[slots_np]
+        if (
+            preserve_logits
+            and self.logprobs_mode != "processed_logprobs"
+            and np.any(self._needs_logprobs[slots_np])
         ):
             logits = logits.clone()
         ctx = LogitsContext(
@@ -514,6 +537,8 @@ class RwkvSampler(Sampler):
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        *,
+        preserve_logits: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return_processed_logprobs = (
             return_logprobs and self.logprobs_mode == "processed_logprobs"
@@ -526,6 +551,7 @@ class RwkvSampler(Sampler):
             input_ids,
             expanded_local_pos,
             seq_lens_upper_bound_np,
+            preserve_logits,
         )
         # RAPID's scalar defaults match canonical sampling. Avoid gathering
         # six control tensors from UVA in the common rollout path.
@@ -685,15 +711,51 @@ class RwkvModelState(DefaultModelState):
         input_batch: InputBatch,
         grammar_output: Any | None,
     ) -> SamplerOutput | None:
-        del model
-        if self._sampler is None:
+        sampler = self._sampler
+        if sampler is None:
             return None
-        return self._sampler.sample_hidden_states(
+        output = sampler.sample_hidden_states(
             hidden_states,
             input_batch,
             grammar_output,
             self.structured_outputs_worker,
         )
+        if (
+            output is not None
+            or grammar_output is None
+            or sampler.logprobs_mode == "processed_logprobs"
+            or not np.any(sampler._needs_logprobs[input_batch.idx_mapping_np])
+        ):
+            return output
+
+        # The runner masks logits in place. Save only structured requests
+        # that need raw scores, before the mask or any other processor.
+        grammar_ids = set(grammar_output.structured_output_request_ids)
+        rows = np.array(
+            [
+                i
+                for i, req_id in enumerate(input_batch.req_ids)
+                if req_id in grammar_ids
+                and sampler._needs_logprobs[input_batch.idx_mapping_np[i]]
+            ],
+            dtype=np.int64,
+        )
+        if not rows.size:
+            return None
+        logits = model.compute_logits(hidden_states)
+        raw = (
+            logits.clone()
+            if len(rows) == len(logits)
+            else logits.index_select(0, async_tensor_h2d(rows, device=logits.device))
+        )
+        assert self.structured_outputs_worker is not None
+        self.structured_outputs_worker.apply_grammar_bitmask(
+            logits,
+            input_batch,
+            grammar_output.structured_output_request_ids,
+            grammar_output.grammar_bitmask,
+        )
+        return sampler(logits, input_batch, raw_grammar=(rows, raw))
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
