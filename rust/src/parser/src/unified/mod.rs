@@ -218,6 +218,16 @@ mod tests {
 
 /// Incremental parser that extracts reasoning and tool-call events from assistant output.
 pub trait UnifiedParser: Send {
+    /// Whether the parser needs intermediate output to detect a complete turn.
+    fn supports_early_stop(&self) -> bool {
+        false
+    }
+
+    /// Whether the current turn is complete before the engine stops.
+    fn should_stop(&self) -> bool {
+        false
+    }
+
     /// Construct a boxed parser instance for one request stream.
     fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
     where

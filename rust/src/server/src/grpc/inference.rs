@@ -335,6 +335,7 @@ async fn generate_stream_responses(
                     SampledDelta {
                         token_ids,
                         logprobs,
+                        ..
                     },
                 finished,
             }) => convert::to_sequence_output(

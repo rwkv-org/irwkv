@@ -113,11 +113,10 @@ impl DefaultChatOutputProcessor {
         } else {
             let tool_parsing_enabled = request.tool_parsing_enabled();
             let tool_parser = if tool_parsing_enabled {
-                Some(Self::resolve_tool_parser(
-                    request.tools(),
-                    model_id,
-                    tool_call_parser,
-                )?)
+                let mut parser =
+                    Self::resolve_tool_parser(request.tools(), model_id, tool_call_parser)?;
+                parser.configure_parallel_tool_calls(request.parallel_tool_calls());
+                Some(parser)
             } else {
                 None
             };
@@ -126,6 +125,9 @@ impl DefaultChatOutputProcessor {
             Box::new(CombinedParser::new(reasoning_parser, tool_parser)) as Box<dyn UnifiedParser>
         };
 
+        if request.tool_parsing_enabled() && parser.supports_early_stop() {
+            request.intermediate = true;
+        }
         if parser.preserve_special_tokens() {
             request.decode_options.skip_special_tokens = false;
         }
@@ -353,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn rwkv_auto_grammar_uses_the_tool_call_trigger() {
+    fn rwkv_auto_grammar_uses_all_tool_call_triggers() {
         for (parallel, strict, structured) in [
             (false, None, false),
             (false, None, true),
@@ -400,23 +402,12 @@ mod tests {
             let tag =
                 serde_json::to_value(xgrammar_structural_tag::StructuralTag::new(built.format))
                     .unwrap();
-            if parallel {
-                assert_eq!(tag["format"]["type"], "triggered_tags");
-                assert_eq!(
-                    tag["format"]["triggers"],
-                    serde_json::json!(["**Tool Call:**"])
-                );
-                assert!(!tag["format"]["stop_after_first"].as_bool().unwrap_or(false));
+            let calls = if parallel {
+                &tag["format"]
             } else {
                 assert_eq!(tag["format"]["type"], "sequence");
                 let elements = tag["format"]["elements"].as_array().unwrap();
                 assert_eq!(elements.len(), 2);
-                assert_eq!(elements[0]["type"], "triggered_tags");
-                assert_eq!(
-                    elements[0]["triggers"],
-                    serde_json::json!(["**Tool Call:**"])
-                );
-                assert_eq!(elements[0]["stop_after_first"], serde_json::json!(true));
                 assert_eq!(elements[1]["type"], "optional");
                 assert_eq!(elements[1]["content"]["type"], "or");
                 let stop_values: Vec<&str> = elements[1]["content"]["elements"]
@@ -426,8 +417,64 @@ mod tests {
                     .map(|item| item["value"].as_str().unwrap())
                     .collect();
                 assert_eq!(stop_values, vec!["✿", "\nUser:", "\n### User"]);
+                &elements[0]
+            };
+            assert_eq!(calls["type"], "triggered_tags");
+            assert_eq!(calls["stop_after_first"], !parallel);
+            let markers = [
+                "**Tool Call:**",
+                "<tool_call>",
+                "<tool_calls>",
+                "```tool_call",
+            ];
+            assert_eq!(calls["triggers"], serde_json::json!(markers));
+            for (index, marker) in markers.iter().enumerate() {
+                assert_eq!(calls["tags"][index]["begin"], *marker);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rwkv_tool_call_array_respects_single_call_limit() {
+        use futures::{TryStreamExt as _, stream};
+        use irwkv_parser::tool::{RwkvToolParser, ToolParser as _};
+        use irwkv_parser::unified::CombinedParser;
+        use irwkv_text::output::{DecodedTextEvent, Finished};
+        use irwkv_text::{DecodedText, SampledDelta};
+
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+
+        let parser = CombinedParser::new(None, Some(RwkvToolParser::create(&[]).unwrap()));
+        let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+            decoded: DecodedText::unattributed(
+                r#"<tool_calls>[{"name":"first","arguments":{"x":1}},{"name":"second","arguments":{}}]</tool_calls>"#,
+            ),
+            sampled: SampledDelta::default(),
+            finished: Some(Box::new(Finished {
+                usage: irwkv_llm::TokenUsage::default(),
+                finish_reason: crate::FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                sampling_mask: None,
+            })),
+        })]);
+        let parsed = super::unified_event_stream(decoded, Box::new(parser));
+        let events = super::structured_chat_event_stream(parsed, false)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let [
+            ChatEvent::ToolCallStart { index: 0, .. },
+            ChatEvent::ToolCallArgumentsDelta { .. },
+            ChatEvent::ToolCallEnd { call, .. },
+            ChatEvent::Done { message, .. },
+        ] = events.as_slice()
+        else {
+            panic!("expected one streamed call: {events:?}");
+        };
+        assert_eq!(call.name, "first");
+        assert_eq!(call.arguments, r#"{"x":1}"#);
+        assert!(message.tool_calls().eq([call]));
     }
 
     #[test]
@@ -467,11 +514,8 @@ mod tests {
             let elements = tag["format"]["elements"].as_array().unwrap();
             assert_eq!(elements[0]["triggers"], serde_json::json!(["<tool_call>"]));
             assert_eq!(elements[0]["stop_after_first"], !parallel);
-            assert_eq!(
-                elements[0]["tags"][0]["begin"],
-                "<tool_call>\n{\"name\": \"lookup\", \"arguments\": "
-            );
-            assert_eq!(elements[0]["tags"][0]["end"], "}\n</tool_call>");
+            assert_eq!(elements[0]["tags"][0]["begin"], "<tool_call>");
+            assert_eq!(elements[0]["tags"][0]["end"], "</tool_call>");
             assert_eq!(elements[1]["content"]["value"], "<|im_end|>");
         }
     }

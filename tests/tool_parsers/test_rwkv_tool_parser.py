@@ -119,15 +119,129 @@ def _stream(
     [
         "There is no tool call here.",
         '```json\n{"name": "get_weather", "arguments": {}}\n```',
+        '```json\n[{"name":"get_weather","arguments":{}}]\n```',
+        '```tool_call_example\n{"name":"get_weather","arguments":{}}\n```',
+        "Checking. ```tool_call",
+        "**Tool Call:** plain text " + _chatml_tool_call("get_weather", {}),
         '**Tool Call:**\n```json\n{"name": "get_weather"}\n```',
+        '<tool_call>{"name":"other",'
+        '"function":{"name":"get_weather","arguments":{}}}</tool_call>',
+        '<tool_call>{"name":1,'
+        '"function":{"name":"get_weather","arguments":{}}}</tool_call>',
+        '<tool_call>{"name":"get_weather","arguments":null,"input":{}}</tool_call>',
+        '<tool_call>{"function":{"name":"get_weather",'
+        '"arguments":[],"input":{}}}</tool_call>',
+        '<tool_call>{"function":{"name":1,"arguments":{}}}</tool_call>',
+        '<tool_call>{"function":{"name":"get_weather","arguments":[]}}</tool_call>',
+        '<tool_call>{"function":{"name":"get_weather","arguments":"[]"}}</tool_call>',
+        "<tool_calls>[]</tool_calls>",
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"unknown","arguments":{}}]</tool_calls>'
+        + _chatml_tool_call("get_weather", {}),
         _tool_call("unknown", {"city": "Paris"}),
     ],
 )
 def test_non_tool_output_remains_content(text: str) -> None:
     tools = [_tool("get_weather")]
-    result = _parser(tools).extract_tool_calls(text, _request(tools))
+    request = _request(tools)
+    result = _parser(tools).extract_tool_calls(text, request)
 
     assert (result.tools_called, result.tool_calls, result.content) == (False, [], text)
+    parser = _parser(tools)
+    deltas = _stream(parser, text, request, 1)
+    assert "".join(delta.content or "" for delta in deltas) == text
+    assert not any(delta.tool_calls for delta in deltas)
+    assert not parser.should_stop
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("value", [{"command": "ls"}, '{"command":"ls"}'])
+def test_input_alias(wrapped: bool, value: dict | str) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools)
+    function = {"name": "bash", "input": value}
+    payload = {"function": function} if wrapped else function
+    text = f"<tool_call>{json.dumps(payload)}</tool_call>"
+    parser = _parser(tools)
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, 1)
+    for calls in (result.tool_calls, deltas[0].tool_calls):
+        assert json.loads(calls[0].function.arguments) == {"command": "ls"}
+
+
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+@pytest.mark.parametrize("chunk_size", [1, 10_000])
+@pytest.mark.parametrize(
+    "separator",
+    [
+        "Q: OBSERVATION:",
+        "### Tool Output",
+        "Human: <tool_response>",
+        "<tool_result>",
+        "prose",
+        "```tool_call_example",
+        "**Tool Call:** invalid fence",
+        "<tool_call>invalid</tool_call>",
+        _chatml_tool_call("unknown", {}),
+    ],
+)
+def test_stops_before_future_turns(
+    parser_name: str, chunk_size: int, separator: str
+) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools)
+    parser = _parser(tools, parser_name)
+    call = _chatml_tool_call("bash", {})
+    text = f"Checking.{call} \n\t{call}\n\n{separator}\n{call}"
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, chunk_size)
+    assert result.content == "".join(d.content or "" for d in deltas) == "Checking."
+    assert len(result.tool_calls) == sum(len(d.tool_calls) for d in deltas) == 2
+    assert parser.should_stop
+
+
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+@pytest.mark.parametrize("parallel", [True, False])
+def test_single_call_stop_at_close(parser_name: str, parallel: bool) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools, parallel_tool_calls=parallel)
+    parser = _parser(tools, parser_name)
+    assert parser.supports_early_stop
+    _stream(parser, _chatml_tool_call("bash", {}), request, 1)
+    assert parser.should_stop is not parallel
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10_000])
+def test_mixed_envelopes_only_scan_for_the_active_close(chunk_size: int) -> None:
+    tools = [_tool("bash")]
+    request = _request(tools)
+    prefix = '例\n```tool_call_example\n{"name":"bash","arguments":{}}\n```\n'
+    command = "echo **Tool Call:** ```json"
+    flat = '{"name":"bash","arguments":{"command":"ls"}}'
+    flat_with_extra = '{"name":"bash","arguments":{"command":"ls"},"function":"x"}'
+    wrapped = '{"type":"function","function":' + flat + "}"
+    text = (
+        prefix
+        + _chatml_tool_call("bash", {"command": command})
+        + f"\n```tool_call\n{flat_with_extra}\n```"
+        + f"\n```tool_call{wrapped}```"
+        + f'\n**Tool Call:**\t```json\n{{"function":{flat}}}\n```'
+        + f"\n<tool_calls>{wrapped}</tool_calls>"
+        + _chatml_tool_call("bash", {"command": "ignored"})
+    )
+    result = _parser(tools).extract_tool_calls(text, request)
+    deltas = _stream(_parser(tools), text, request, chunk_size)
+    assert result.content == "".join(delta.content or "" for delta in deltas) == prefix
+    streamed = [call for delta in deltas for call in delta.tool_calls]
+    assert [call.index for call in streamed] == [0, 1, 2, 3, 4]
+    for calls in (result.tool_calls, streamed):
+        assert [json.loads(call.function.arguments)["command"] for call in calls] == [
+            command,
+            "ls",
+            "ls",
+            "ls",
+            "ls",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -156,17 +270,65 @@ def test_extracts_authoritative_fenced_json(tool_choice: Any, name: str) -> None
     assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Paris"}
 
 
-def test_named_choice_rejects_a_different_tool() -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        _tool_call("get_forecast", {"city": "Paris"}),
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"get_forecast","arguments":{}}]</tool_calls>',
+    ],
+)
+def test_named_choice_rejects_a_different_tool(text: str) -> None:
     tools = [_tool("get_weather"), _tool("get_forecast")]
     request = _request(
         tools,
         {"type": "function", "function": {"name": "get_weather"}},
+        parallel_tool_calls=False,
     )
-    text = _tool_call("get_forecast", {"city": "Paris"})
 
     result = _parser(tools).extract_tool_calls(text, request)
 
     assert (result.tools_called, result.tool_calls, result.content) == (False, [], text)
+    deltas = _stream(_parser(tools), text, request, 1)
+    assert "".join(delta.content or "" for delta in deltas) == text
+    assert not any(delta.tool_calls for delta in deltas)
+
+
+@pytest.mark.parametrize(("count", "parallel"), [(1, True), (2, True), (2, False)])
+def test_extracts_and_streams_tool_call_arrays(count: int, parallel: bool) -> None:
+    tools = [_tool("bash"), _tool("get_weather")]
+    request = _request(tools, parallel_tool_calls=parallel)
+    items = [
+        {
+            "id": "call_818f2cb8b03a4d38bccbbc4a",
+            "name": "bash",
+            "type": "function",
+            "function": {"name": "bash", "arguments": '{"command":"ls -la"}'},
+        },
+        {"name": "get_weather", "arguments": {"city": "Paris"}},
+    ]
+    text = f"<tool_calls>\n{json.dumps(items[:count], indent=2)}\n</tool_calls>"
+    parser = _parser(tools)
+    result = parser.extract_tool_calls(text, request)
+    deltas = _stream(parser, text, request, 1)
+    assert result.content is None
+    assert parser.should_stop
+    assert len(deltas) == 1 and deltas[0].content is None
+    streamed = deltas[0].tool_calls
+    expected = [("bash", {"command": "ls -la"}), ("get_weather", {"city": "Paris"})]
+    expected = expected[:count] if parallel else expected[:1]
+    for calls in (result.tool_calls, streamed):
+        assert [
+            (call.function.name, json.loads(call.function.arguments)) for call in calls
+        ] == expected
+    assert [call.index for call in streamed] == list(range(len(expected)))
+    assert len({call.id for call in streamed if call.id}) == len(expected)
+    assert parser.streamed_args_for_tool == [
+        call.function.arguments for call in streamed
+    ]
+
+    chatml = _parser(tools, "rwkv7s")
+    assert chatml.extract_tool_calls(text, request).content == text
 
 
 def test_extracts_parallel_calls_and_json_string_arguments() -> None:
@@ -272,10 +434,12 @@ def test_stream_payloads_are_parsed_once(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     assert parser_cls is not None
     parser = parser_cls(FakeTokenizer(), tools=tools)
-    call_count = 64
+    fence_count = 64
     text = "\n".join(
-        _tool_call("get_weather", {"city": str(index)}) for index in range(call_count)
+        _tool_call("get_weather", {"city": str(index)}) for index in range(fence_count)
     )
+    item = '{"name":"get_weather","arguments":{}}'
+    text += f"\n<tool_calls>[{item},{item}]</tool_calls>"
     parse_payload = RwkvToolParser._parse_payload
     payload_parse_count = 0
 
@@ -299,8 +463,8 @@ def test_stream_payloads_are_parsed_once(monkeypatch: pytest.MonkeyPatch) -> Non
             deltas.append(delta)
 
     tool_calls = [call for delta in deltas for call in (delta.tool_calls or [])]
-    assert len(tool_calls) == call_count
-    assert payload_parse_count == call_count
+    assert [call.index for call in tool_calls] == list(range(fence_count + 2))
+    assert payload_parse_count == fence_count + 1
 
 
 @pytest.mark.parametrize("suffix", ["", "\n", "\n``"])
@@ -334,24 +498,34 @@ def test_stream_ignores_unclosed_fence_after_complete_json_payload(
     assert mixed_content == ""
 
 
-def test_stream_stops_after_first_complete_invalid_call() -> None:
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        _tool_call("unknown", {"city": "London"}),
+        "<tool_calls>[]</tool_calls>",
+        '<tool_calls>[{"name":"get_weather","arguments":{}},'
+        '{"name":"unknown","arguments":{}}]</tool_calls>',
+    ],
+)
+def test_stops_after_first_complete_invalid_call(invalid: str) -> None:
     tools = [_tool("get_weather")]
     request = _request(tools)
     parser = _parser(tools)
     text = "\n".join(
         [
             _tool_call("get_weather", {"city": "Paris"}),
-            _tool_call("unknown", {"city": "London"}),
+            invalid,
             _tool_call("get_weather", {"city": "Berlin"}),
         ]
     )
 
+    result = parser.extract_tool_calls(text, request)
     deltas = _stream(parser, text, request, 7)
-
-    tool_calls = [call for delta in deltas for call in (delta.tool_calls or [])]
-    assert len(tool_calls) == 1
-    assert tool_calls[0].function is not None
-    assert json.loads(tool_calls[0].function.arguments or "") == {"city": "Paris"}
+    assert result.content is None and not any(delta.content for delta in deltas)
+    streamed = [call for delta in deltas for call in delta.tool_calls]
+    for calls in (result.tool_calls, streamed):
+        assert len(calls) == 1
+        assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
 
 
 def test_honors_parallel_tool_calls_false() -> None:
@@ -418,17 +592,50 @@ def test_responses_required_and_named_keep_native_format(tool_choice: Any) -> No
     assert request.structured_outputs is None
 
 
-def test_required_tool_structural_tag_uses_rwkv_format(monkeypatch) -> None:
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+def test_required_grammar_preserves_schema_refs_and_literal_names(
+    parser_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr("irwkv.envs.IRWKV_ENFORCE_STRICT_TOOL_CALLING", True)
-    tools = [_tool("get_weather")]
-    tag = _parser(tools).get_structural_tag(_request(tools, "required"))
+    tool = _tool("get.weather+*")
+    tool.function.strict = True
+    tool.function.parameters = {
+        "type": "object",
+        "$defs": {"city": {"type": "string"}},
+        "properties": {"city": {"$ref": "#/$defs/city"}},
+        "required": ["city"],
+    }
+    tag = _parser([tool], parser_name).get_structural_tag(_request([tool], "required"))
 
     assert tag is not None
-    tool_tag = tag.model_dump()["format"]["elements"][1]["tags"][0]
-    assert tool_tag["begin"] == (
-        '**Tool Call:**\n```json\n{"name": "get_weather", "arguments": '
-    )
-    assert tool_tag["end"] == "}\n```"
+    grammar = Grammar.from_structural_tag(tag)
+    flat = {"name": tool.function.name, "arguments": {"city": "Paris"}}
+    wrapped = {"id": "call_123", "type": "function", "function": flat}
+    envelopes = [("<tool_call>", "</tool_call>")]
+    if parser_name == "rwkv":
+        envelopes.extend(
+            [("**Tool Call:**\t```json\r\n", "```"), ("```tool_call", "```")]
+        )
+        body = json.dumps(
+            [wrapped, {**flat, "arguments": {"city": "Berlin"}}], indent=2
+        )
+        array = f"<tool_calls>\r\n{body}\n</tool_calls>"
+        assert _is_grammar_accept_string(grammar, array)
+        assert not _is_grammar_accept_string(grammar, array.replace('"Berlin"', "1"))
+    for begin, end in envelopes:
+        for payload in (flat, wrapped, {"function": flat}):
+            for body in (
+                json.dumps(payload, separators=(",", ":")),
+                json.dumps(payload),
+                json.dumps(payload, indent=2),
+            ):
+                assert _is_grammar_accept_string(grammar, begin + body + end)
+        call = begin + json.dumps(wrapped) + end
+        assert not _is_grammar_accept_string(grammar, call.replace('"Paris"', "1"))
+        assert not _is_grammar_accept_string(grammar, call.replace("get.", "getX"))
+        assert not _is_grammar_accept_string(
+            grammar, call.replace('"function"', '"other"', 1)
+        )
 
 
 @pytest.mark.parametrize("turn_stop", ["✿", "\nUser:", "\n### User"])
@@ -448,6 +655,11 @@ def test_rwkv_required_grammar_handles_native_turn_stops(turn_stop: str) -> None
     )
 
     assert _is_grammar_accept_string(grammar, call + turn_stop)
+    array = (
+        '<tool_calls>[{"id":"call_1","type":"function","function":'
+        r'{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]</tool_calls>'
+    )
+    assert _is_grammar_accept_string(grammar, array + turn_stop)
     assert not _is_grammar_accept_string(
         grammar,
         "reasoning" + turn_stop,
@@ -499,13 +711,22 @@ def test_rwkv_auto_single_call_grammar_handles_native_turn_stops(
     assert not _is_grammar_accept_string(request_grammar, call + "\n" + call)
 
 
-def test_rwkv7s_extracts_a_single_call_without_surrounding_whitespace() -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"name":"get_weather","arguments":{"city":"Paris"}}',
+        r'{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}',
+    ],
+)
+def test_rwkv7s_extracts_a_single_call_without_surrounding_whitespace(
+    payload: str,
+) -> None:
     tools = [_tool("get_weather")]
     request = _request(tools)
     parser = _parser(tools, "rwkv7s")
     assert isinstance(parser, Rwkv7sToolParser)
     assert parser.structural_tag_model == "rwkv7s"
-    text = '<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>'
+    text = f"<tool_call>{payload}</tool_call>"
 
     extracted = parser.extract_tool_calls(text, request)
     assert extracted.content is None
@@ -517,6 +738,7 @@ def test_rwkv7s_extracts_a_single_call_without_surrounding_whitespace() -> None:
     assert json.loads(deltas[0].tool_calls[0].function.arguments) == {"city": "Paris"}
 
 
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
 @pytest.mark.parametrize("chunk_size", [1, 7, 10_000])
 @pytest.mark.parametrize(
     ("choice", "parallel", "expected_names"),
@@ -532,25 +754,27 @@ def test_rwkv7s_extracts_a_single_call_without_surrounding_whitespace() -> None:
         ({"type": "function", "function": {"name": "get_forecast"}}, True, []),
     ],
 )
-def test_rwkv7s_extracts_and_streams_chatml_calls(
-    chunk_size: int, choice: Any, parallel: bool, expected_names: list[str]
+def test_extracts_and_streams_chatml_calls(
+    parser_name: str,
+    chunk_size: int,
+    choice: Any,
+    parallel: bool,
+    expected_names: list[str],
 ) -> None:
     tools = [_tool("get_weather"), _tool("get_forecast")]
     request = _request(tools, choice, parallel)
     prefix = "查詢天氣 ☀️\n\n"
     text = (
-        prefix
-        + _chatml_tool_call("get_weather", '{"city": "臺北"}')
-        + "\n"
-        + _chatml_tool_call("get_forecast", {"city": "東京"})
-        + "<|im_end|>"
+        prefix + '<tool_call>{"type":"function","function":{"name":"get_weather",'
+        '"arguments":{"city":"臺北"}}}</tool_call>\n'
+        + _chatml_tool_call("get_forecast", '{"city": "東京"}')
+        + "\nQuestion: <tool_result>...<|im_end|>"
     )
     expected_content = prefix if expected_names else text
     expected_arguments = [{"city": "臺北"}, {"city": "東京"}][: len(expected_names)]
 
-    extracted = Rwkv7sToolParser(FakeTokenizer(), tools).extract_tool_calls(
-        text, request
-    )
+    parser = _parser(tools, parser_name)
+    extracted = parser.extract_tool_calls(text, request)
     assert extracted.tools_called == bool(expected_names)
     assert extracted.content == expected_content
     assert [call.function.name for call in extracted.tool_calls] == expected_names
@@ -558,52 +782,52 @@ def test_rwkv7s_extracts_and_streams_chatml_calls(
         json.loads(call.function.arguments) for call in extracted.tool_calls
     ] == expected_arguments
 
-    parser = Rwkv7sToolParser(FakeTokenizer(), tools)
     deltas = _stream(parser, text, request, chunk_size)
     calls = [call for delta in deltas for call in delta.tool_calls]
     assert "".join(delta.content or "" for delta in deltas) == expected_content
     assert [call.index for call in calls] == list(range(len(expected_names)))
     assert [call.function.name for call in calls] == expected_names
     assert [json.loads(call.function.arguments) for call in calls] == expected_arguments
+    assert isinstance(parser, RwkvToolParser)
     assert parser.finish_streaming() is None
 
 
 @pytest.mark.parametrize(
-    ("invalid", "trailing_call"),
+    "invalid",
     [
-        ("<tool_call>invalid JSON</tool_call>", True),
-        (_chatml_tool_call("unknown", {}), True),
-        (_chatml_tool_call("get_weather", {})[:-3], False),
-        ("<tool_cal", False),
-    ],
+        f"<tool_call>{payload}</tool_call>\n" + _chatml_tool_call("get_weather", {})
+        for payload in (
+            "invalid JSON",
+            '{"name":"unknown","arguments":{}}',
+            '{"type":"other","function":{"name":"get_weather","arguments":{}}}',
+            '{"function":{"name":"get_weather"}}',
+        )
+    ]
+    + ["<tool_cal", _chatml_tool_call("get_weather", {})[:-3]],
 )
 @pytest.mark.parametrize("valid_first", [False, True])
-def test_rwkv7s_preserves_incomplete_text_and_short_circuits(
-    invalid: str, trailing_call: bool, valid_first: bool
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
+def test_preserves_incomplete_text_and_short_circuits(
+    parser_name: str, invalid: str, valid_first: bool
 ) -> None:
     tools = [_tool("get_weather")]
     request = _request(tools)
     valid = _chatml_tool_call("get_weather", {})
     prefix = "Checking.\n\n"
-    text = (
-        prefix
-        + (valid + "\n" if valid_first else "")
-        + invalid
-        + ("\n" + valid if trailing_call else "")
-    )
+    text = prefix + (valid + "\n" if valid_first else "") + invalid
     expected_content = prefix if valid_first else text
 
-    extracted = Rwkv7sToolParser(FakeTokenizer(), tools).extract_tool_calls(
-        text, request
-    )
+    parser = _parser(tools, parser_name)
+    extracted = parser.extract_tool_calls(text, request)
     assert extracted.content == expected_content
     assert len(extracted.tool_calls) == int(valid_first)
 
-    deltas = _stream(Rwkv7sToolParser(FakeTokenizer(), tools), text, request, 1)
+    deltas = _stream(parser, text, request, 1)
     assert "".join(delta.content or "" for delta in deltas) == expected_content
     assert sum(len(delta.tool_calls) for delta in deltas) == int(valid_first)
 
 
+@pytest.mark.parametrize("parser_name", ["rwkv", "rwkv7s"])
 @pytest.mark.parametrize(
     ("choice", "parallel", "allow_text", "allow_second"),
     [
@@ -614,12 +838,12 @@ def test_rwkv7s_preserves_incomplete_text_and_short_circuits(
         ({"type": "function", "function": {"name": "get_weather"}}, True, False, False),
     ],
 )
-def test_rwkv7s_chatml_grammar(
-    choice: Any, parallel: bool, allow_text: bool, allow_second: bool
+def test_tool_choice_grammar(
+    parser_name: str, choice: Any, parallel: bool, allow_text: bool, allow_second: bool
 ) -> None:
     tools = [_tool("get_weather"), _tool("get_forecast")]
     parser_cls = ParserManager.get_parser(
-        tool_parser_name="rwkv7s",
+        tool_parser_name=parser_name,
         enable_auto_tools=True,
         tool_strict_level="parameter",
     )
@@ -633,7 +857,7 @@ def test_rwkv7s_chatml_grammar(
     grammar = Grammar.from_structural_tag(tag)
     call = _chatml_tool_call("get_weather", {"city": "Paris"})
     other = _chatml_tool_call("get_forecast", {"city": "Berlin"})
-    stop = "<|im_end|>"
+    stop = "<|im_end|>" if parser_name == "rwkv7s" else "✿"
 
     assert _is_grammar_accept_string(grammar, "Checking.\n\n" + call)
     assert _is_grammar_accept_string(grammar, call + stop)
@@ -643,6 +867,27 @@ def test_rwkv7s_chatml_grammar(
     assert not _is_grammar_accept_string(grammar, _chatml_tool_call("unknown", {}))
     assert not _is_grammar_accept_string(grammar, _chatml_tool_call("get_weather", {}))
     assert _is_grammar_accept_string(grammar, other + stop) == isinstance(choice, str)
+    if parser_name == "rwkv":
+        flat = '{"name":"get_weather","arguments":{"city":"Paris"}}'
+        wrapped = f'{{"id":"call_1","function":{flat}}}'
+        one = f"<tool_calls>[{wrapped}]</tool_calls>"
+        two = f"<tool_calls>[{wrapped},{flat}]</tool_calls>"
+        assert _is_grammar_accept_string(grammar, f"<tool_calls>{flat}</tool_calls>")
+        assert _is_grammar_accept_string(grammar, one + stop)
+        assert _is_grammar_accept_string(grammar, two + stop) == allow_second
+        assert not _is_grammar_accept_string(grammar, "<tool_calls>[]</tool_calls>")
+        assert not _is_grammar_accept_string(
+            grammar, f"<tool_calls>[{wrapped},null]</tool_calls>"
+        )
+        fenced = (
+            '```tool_call\n{"type":"function","function":'
+            '{"name":"get_weather","arguments":{"city":"Paris"}}}\n```'
+        )
+        assert _is_grammar_accept_string(grammar, fenced + stop)
+        assert _is_grammar_accept_string(grammar, call + "\n" + fenced) == allow_second
+        assert not _is_grammar_accept_string(
+            grammar, fenced.replace("get_weather", "unknown")
+        )
     if choice == "required":
         assert not _is_grammar_accept_string(
             grammar, "Checking." + stop, require_termination=False

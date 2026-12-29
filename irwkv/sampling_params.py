@@ -430,8 +430,8 @@ class SamplingParams(
     still computed. Conflict checking is performed at the engine level."""
 
     penalty_decay: float = 1.0
-    """Decay applied to model-specific additive token penalties after each
-    sampled token. One disables decay."""
+    """RWKV decay factor for accumulated frequency penalties. Presence
+    penalties stay fixed. One disables decay."""
     routed_experts_prompt_start: StrictInt = 0
     """Skip this many prompt rows when returning routed expert IDs."""
 

@@ -67,6 +67,8 @@ from irwkv.entrypoints.serve.utils.api_utils import get_max_tokens
 from irwkv.entrypoints.serve.utils.request_logger import RequestLogger
 from irwkv.entrypoints.serve.utils.tool_calls_utils import (
     maybe_filter_parallel_tool_calls,
+    parse_output_delta,
+    should_use_parser_early_stop,
 )
 from irwkv.exceptions import GenerationError, IRWKVValidationError
 from irwkv.inputs import EngineInput
@@ -81,10 +83,13 @@ from irwkv.renderers.online_renderer import (
     ResponsesPreviousMessages,
     ResponsesRenderResult,
 )
-from irwkv.sampling_params import SamplingParams, StructuredOutputsParams
+from irwkv.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from irwkv.tokenizers import TokenizerLike
 from irwkv.utils import random_uuid
-from irwkv.utils.collection_utils import as_list
 
 logger = init_logger(__name__)
 
@@ -422,6 +427,10 @@ class OpenAIServingResponses(GenerateBaseServing):
             context = SimpleContext(
                 response_parser=response_parser,
             )
+            if not request.stream and should_use_parser_early_stop(
+                request, response_parser, self.enable_auto_tools
+            ):
+                sampling_params.output_kind = RequestOutputKind.DELTA
 
         reasoning_parser_kwargs = None
         if (
@@ -613,7 +622,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                 async for res in generator:
                     context.request_metrics = res.metrics
                     context.append_output(res)
-                    # NOTE(woosuk): The stop condition is handled by the engine.
                     yield context
 
             if not context.need_builtin_tool_call():
@@ -690,8 +698,39 @@ class OpenAIServingResponses(GenerateBaseServing):
         async with AsyncExitStack() as exit_stack:
             try:
                 await self._initialize_tool_sessions(request, context, exit_stack)
-                async for _ in result_generator:
-                    pass
+                parser = context.response_parser
+                early_stop = (
+                    isinstance(context, SimpleContext)
+                    and not request.stream
+                    and should_use_parser_early_stop(
+                        request, parser, self.enable_auto_tools
+                    )
+                )
+                if early_stop and (close := getattr(result_generator, "aclose", None)):
+                    exit_stack.push_async_callback(close)
+                prompt_token_ids = None
+                async for ctx in result_generator:
+                    if not early_stop:
+                        continue
+                    assert isinstance(ctx, SimpleContext) and parser is not None
+                    res = ctx.last_output
+                    if res is None:
+                        continue
+                    if res.prompt_token_ids is not None:
+                        prompt_token_ids = res.prompt_token_ids
+                    if not res.outputs:
+                        continue
+                    output = res.outputs[0]
+                    if not output.finished():
+                        parse_output_delta(
+                            parser,
+                            request,
+                            output,
+                            prompt_token_ids,
+                            early_stop=True,
+                        )
+                        if output.finished():
+                            break
             except asyncio.CancelledError:
                 return self.create_error_response("Client disconnected")
 
@@ -1117,6 +1156,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         ],
     ) -> AsyncGenerator[StreamingResponsesResponse, None]:
         processor = SimpleStreamingEventProcessor(tools=request.tools)
+        early_stop = should_use_parser_early_stop(
+            request, context.response_parser, self.enable_auto_tools
+        )
 
         hide_stream_metadata = (
             not request.include_reasoning and context.response_parser is not None
@@ -1134,28 +1176,35 @@ class OpenAIServingResponses(GenerateBaseServing):
                 top_logprobs=request.top_logprobs,
             )
 
+        prompt_token_ids = None
         async for ctx in result_generator:
             assert isinstance(ctx, SimpleContext)
-            if ctx.last_output is None or not ctx.last_output.outputs:
+            if ctx.last_output is None:
+                continue
+            if ctx.last_output.prompt_token_ids is not None:
+                prompt_token_ids = ctx.last_output.prompt_token_ids
+            if not ctx.last_output.outputs:
                 continue
 
             output = ctx.last_output.outputs[0]
             self._raise_if_error(output.finish_reason, request.request_id)
-            delta_text = output.text
-            delta_token_ids = as_list(output.token_ids)
-
             if ctx.response_parser:
-                delta_message = ctx.response_parser.parse_delta(
-                    delta_text=delta_text,
-                    delta_token_ids=delta_token_ids,
-                    request=request,
-                    prompt_token_ids=ctx.last_output.prompt_token_ids,
-                    finished=output.finish_reason is not None,
+                delta_message = parse_output_delta(
+                    ctx.response_parser,
+                    request,
+                    output,
+                    prompt_token_ids,
+                    early_stop=early_stop,
                 )
             else:
                 delta_message = DeltaMessage(content=output.text)
 
+            stop_generation = (
+                early_stop and not ctx.last_output.finished and output.finished()
+            )
             if not delta_message:
+                if stop_generation:
+                    break
                 continue
             delta_message = maybe_filter_parallel_tool_calls(delta_message, request)
 
@@ -1172,6 +1221,8 @@ class OpenAIServingResponses(GenerateBaseServing):
 
                 for event in processor.emit_delta(dm, output, _get_logprobs):
                     yield _increment_sequence_number_and_return(event)
+            if stop_generation:
+                break
 
         for event in processor.close_current():
             yield _increment_sequence_number_and_return(event)

@@ -152,10 +152,10 @@ impl TextRequestProcessor {
         )?;
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
-        if request.use_model_stop_strings {
-            if let Some(stops) = &sampling_hints.default_stop_strings {
-                request.decode_options.add_default_stop_strings(stops);
-            }
+        if request.use_model_stop_strings
+            && let Some(stops) = &sampling_hints.default_stop_strings
+        {
+            request.decode_options.add_default_stop_strings(stops);
         }
         let sampling_limits = SamplingLimits {
             max_model_len: self.max_model_len,

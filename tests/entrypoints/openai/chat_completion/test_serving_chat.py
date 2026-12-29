@@ -32,12 +32,13 @@ from irwkv.entrypoints.openai.models.serving import (
 )
 from irwkv.entrypoints.serve.engine.protocol import ErrorResponse
 from irwkv.exceptions import IRWKVValidationError, QueueOverflowError
+from irwkv.inputs import tokens_input
 from irwkv.logprobs import Logprob
 from irwkv.multimodal.inputs import PlaceholderRange
 from irwkv.outputs import CompletionOutput, RequestOutput
 from irwkv.renderers.hf import HfRenderer
 from irwkv.renderers.online_renderer import OnlineRenderer
-from irwkv.tokenizers import get_tokenizer
+from irwkv.sampling_params import RequestOutputKind
 from irwkv.tokenizers.registry import cached_tokenizer_from_config
 from irwkv.v1.engine.async_llm import AsyncLLM
 from irwkv.v1.metrics.stats import RequestStateStats
@@ -131,7 +132,7 @@ class MockModelConfig:
     max_model_len = 100
     revision = None
     code_revision = None
-    tokenizer_revision = None
+    tokenizer_revision = "e6bb6acd9efeba80c3fa64e4e74ff3c8e9b794cf"
     multimodal_config = MultiModalConfig()
     hf_config = MockHFConfig()
     hf_text_config = MockHFConfig()
@@ -354,6 +355,174 @@ async def test_chat_tool_finish_reason_preserves_length(
     )
     assert response.choices[0].message.tool_calls[0].function.name == "weather"
     assert response.choices[0].finish_reason == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "tool_choice",
+    ["auto", "required", {"type": "function", "function": {"name": "bash"}}],
+)
+async def test_rwkv_stops_after_all_choices_and_preserves_metadata(stream, tool_choice):
+    engine = _build_mock_engine()
+    engine.log_requests = False
+    engine.generate = AsyncLLM.generate.__get__(engine, AsyncLLM)
+    serving = _build_serving_chat(engine, tool_parser="rwkv", enable_auto_tools=True)
+    serving.render_chat_request = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    serving.enable_prompt_tokens_details = True
+    serving.system_fingerprint = "test-fingerprint"
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "test"}],
+        tools=[{"type": "function", "function": {"name": "bash"}}],
+        tool_choice=tool_choice,
+        n=2,
+        stream=stream,
+        stream_options={"include_usage": True, "continuous_usage_stats": True}
+        if stream
+        else None,
+        return_prompt_text=True,
+        return_token_ids=True,
+        logprobs=True,
+    )
+    call = '<tool_call>{"name":"bash","input":{}}</tool_call>'
+
+    def delta(index, token_id, text):
+        return CompletionOutput(
+            index=index,
+            text=text,
+            token_ids=(token_id,),
+            cumulative_logprob=None,
+            logprobs=[{token_id: Logprob(logprob=-0.5, decoded_token=text)}],
+        )
+
+    queue = MagicMock(request_id="req")
+    engine.add_request.return_value = queue
+    queue.get_nowait.side_effect = [
+        RequestOutput(
+            "req",
+            "prompt",
+            [1, 2],
+            [None, None],
+            [delta(1, 10, call), delta(0, 20, "<tool")],
+            False,
+            encoder_prompt_token_ids=[3],
+            num_cached_tokens=1,
+            num_cache_creation_tokens=2,
+        ),
+        RequestOutput(
+            "req", None, None, None, [delta(1, 11, "\nQ: OBSERVATION:")], False
+        ),
+        RequestOutput(
+            "req",
+            None,
+            None,
+            None,
+            [delta(1, 12, call), delta(0, 21, call[5:] + "\nHuman:")],
+            False,
+            kv_transfer_params={"key": "value"},
+        ),
+        AssertionError("read past the last tool call"),
+    ]
+    raw_request = MagicMock(headers={})
+    response = await serving.create_chat_completion(request, raw_request)
+    if stream:
+        chunks = [
+            json.loads(line.removeprefix("data: "))
+            async for line in response
+            if "[DONE]" not in line
+        ]
+        terminal = [
+            chunk
+            for chunk in chunks
+            if chunk["choices"] and chunk["choices"][0].get("finish_reason")
+        ]
+        choices = [chunk["choices"][0] for chunk in terminal]
+        assert [choice["index"] for choice in choices] == [1, 0]
+        assert [choice["token_ids"] for choice in choices] == [[11], [21]]
+        assert all(len(c["logprobs"]["content"]) == 1 for c in choices)
+        assert choices[1]["delta"]["tool_calls"][0]["function"]["name"] == "bash"
+        assert all(chunk["usage"]["completion_tokens"] == 2 for chunk in terminal)
+        result = chunks[-1]
+    else:
+        result = response.model_dump()
+        choices = result["choices"]
+        assert [choice["token_ids"] for choice in choices] == [[20, 21], [10, 11]]
+        for choice in choices:
+            assert len(choice["logprobs"]["content"]) == 2
+            assert len(choice["message"]["tool_calls"]) == 1
+            assert choice["message"]["tool_calls"][0]["function"]["name"] == "bash"
+        assert response.prompt_text == "prompt"
+        assert response.prompt_logprobs == [None, None]
+        assert response.kv_transfer_params == {"key": "value"}
+    assert engine.add_request.call_args.args[2].output_kind == RequestOutputKind.DELTA
+    engine.abort.assert_awaited_once_with("req", internal=True)
+    queue.close.assert_called_once()
+    assert [c["finish_reason"] for c in choices] == ["tool_calls", "tool_calls"]
+    assert result["system_fingerprint"] == "test-fingerprint"
+    assert result["usage"]["prompt_tokens"] == 3
+    assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 1
+    assert result["usage"]["prompt_tokens_details"]["created_cache_tokens"] == 2
+    assert result["usage"]["completion_tokens"] == 4
+    assert raw_request.state.request_metadata.final_usage_info.total_tokens == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_rwkv_preserves_engine_length_without_abort(stream):
+    engine = _build_mock_engine()
+    serving = _build_serving_chat(engine, tool_parser="rwkv", enable_auto_tools=True)
+    serving.render_chat_request = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "test"}],
+        tools=[{"type": "function", "function": {"name": "bash"}}],
+        parallel_tool_calls=False,
+        stream=stream,
+    )
+    exhausted = False
+
+    async def generate(*args, **kwargs):
+        nonlocal exhausted
+        result = _make_metrics_request_output()
+        result.outputs[0].text = '<tool_call>{"name":"bash","input":{}}</tool_call>'
+        result.outputs[0].finish_reason = "length"
+        yield result
+        exhausted = True
+
+    engine.generate.side_effect = generate
+    response = await serving.create_chat_completion(request)
+    if stream:
+        chunks = [
+            json.loads(line.removeprefix("data: "))
+            async for line in response
+            if "[DONE]" not in line
+        ]
+        assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+    else:
+        assert response.choices[0].finish_reason == "length"
+    assert exhausted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools", [None, [{"type": "function", "function": {"name": "bash"}}]]
+)
+async def test_rwkv_inactive_tools_keep_final_only(tools):
+    engine = _build_mock_engine()
+    serving = _build_serving_chat(engine, tool_parser="rwkv", enable_auto_tools=True)
+    serving.render_chat_request = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "test"}],
+        tools=tools,
+        tool_choice="none",
+    )
+    output = _make_metrics_request_output()
+    output.outputs[0].text = '<tool_calls>{"name":"bash","input":{}}</tool_calls>'
+    engine.generate.return_value = _single_request_output(output)
+    response = await serving.create_chat_completion(request)
+    params = engine.generate.call_args.args[1]
+    assert params.output_kind == RequestOutputKind.FINAL_ONLY
+    assert response.choices[0].message.content == output.outputs[0].text
+    assert response.choices[0].finish_reason == "stop"
 
 
 @pytest.mark.asyncio
@@ -1621,7 +1790,7 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         tool_parser="rwkv",
     )
 
-    tokenizer = get_tokenizer(MODEL_NAME, subfolder=TOKENIZER_SUBFOLDER)
+    tokenizer = mock_engine.renderer.tokenizer
 
     tools = [
         {

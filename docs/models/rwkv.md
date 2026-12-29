@@ -29,7 +29,7 @@ Checkpoints must use the canonical `model_type="rwkv"` configuration, safetensor
 
 ### FlashRWKV2 Dependency Contract
 
-`requirements/rwkv.txt` pins Git revisions for `transformers-rwkv`, `tokenizers-rwkv`, and FlashRWKV2 0.2.0a8. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
+`requirements/rwkv.txt` pins `FlashRWKV2==0.2.0a11` from PyPI and Git revisions for `transformers-rwkv` and `tokenizers-rwkv`. At model load time, `RwkvForCausalLM` verifies the exact FlashRWKV2 version and public API surface:
 
 - **State & metadata**: `prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_fp16_state_from_tensor`, `prepare_tmix_wkv7_recurrent_metadata`
 - **Fused layer islands**: `infer_embedding_ln0_forward_varlen`, `infer_tmix_postnorm_tokenshift_forward_varlen`, `infer_tmix_wkv_prepare_forward_varlen`, `infer_tmix_wkv7_recurrent_fp32io16_forward_varlen`, `infer_tmix_wkv7_recurrent_fp16_forward_varlen`, `infer_tmix_readout_forward_varlen`, `infer_cmix_forward_varlen`, `infer_post_norm_output_forward_varlen`, `infer_head_linear_all_forward_varlen`
@@ -114,7 +114,7 @@ See [CUDA Graph Capture and Kernel Preparation](../usage/serving.md#3-cuda-graph
 
 ## Decoding defaults
 
-RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_forward_varlen`), where `frequency_penalty` is the additive increment and `penalty_decay` decays each request's per-token penalty state.
+RWKV samples through FlashRWKV2 Rapid-Sampling (`infer_sampling_forward_varlen`). Each generated token incurs a fixed `presence_penalty` on its first occurrence. At each step, `penalty_decay` scales only the accumulated frequency penalties before `frequency_penalty` is added to the sampled token, including its first occurrence.
 
 Unless `--generation-config irwkv` is passed to disable artifact profiles, every RWKV-7 artifact must ship **three standalone `GenerationConfig` files** containing all six Rapid-Sampling fields (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`, `penalty_decay`). Omit `_from_model_config` or set it to `false` so Transformers does not rebuild from `config.json` and drop RWKV-specific fields.
 
@@ -146,9 +146,13 @@ Single GPU (`--pipeline-parallel-size 1`) and two-stage pipeline parallelism (`-
 
 ## Tool calling
 
-The canonical artifact chat template emits `**Tool Call:**` followed by a fenced JSON block (` ```json ... ``` `). Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` (and optionally `--reasoning-parser rwkv` for `<think>...</think>` extraction). Do not pass a copied chat template. See [Quickstart: Tool Calling](../usage/quickstart.md#6-tool-calling).
+Serve with `--enable-auto-tool-choice --tool-call-parser rwkv` and the chat template from the model artifact. The parser recognizes the canonical `**Tool Call:**` followed by a fenced JSON block (```` ```json ... ``` ````). It also accepts the `rwkv7-g1n` formats `<tool_call>...</tool_call>`, ```` ```tool_call ... ``` ````, and `<tool_calls>...</tool_calls>`. The plural tag can contain one call object or a non-empty JSON array of calls. Add `--reasoning-parser rwkv` to extract `<think>...</think>`. See [Quickstart: Tool Calling](../usage/quickstart.md#6-tool-calling).
 
 For RWKV-7S artifacts with the ChatML template, serve with `--enable-auto-tool-choice --tool-call-parser rwkv7s`. This template wraps each JSON call in `<tool_call>...</tool_call>` and ends the assistant turn with `<|im_end|>`.
+
+Both parsers accept flat JSON (`{"name":"bash","arguments":{"command":"ls"}}`) and OpenAI function wrappers (`{"type":"function","function":{"name":"bash","arguments":{"command":"ls"}}}`). The wrapper's `id`, `type`, and matching outer `name` fields are optional. When `arguments` is omitted, `input` is accepted as a fallback alias; the arguments value must be an object or a JSON string encoding one.
+
+After at least one valid tool call is parsed, only whitespace may separate consecutive parallel tool calls; generation stops early once `parallel_tool_calls=false` completes its first call, `</tool_calls>` closes a batch, or non-opener text appears after a closed call.
 
 ---
 

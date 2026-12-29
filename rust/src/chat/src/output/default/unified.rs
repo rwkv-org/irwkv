@@ -9,7 +9,9 @@
 //! assistant events.
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use futures::{StreamExt as _, pin_mut};
+use futures::StreamExt as _;
+use irwkv_engine_core_client::AbortCause;
+use irwkv_llm::{FinishReason, TokenUsage};
 use irwkv_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 use irwkv_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
 use thiserror_ext::AsReport;
@@ -85,6 +87,10 @@ impl UnifiedParserState {
                 Ok(events)
             }
         }
+    }
+
+    fn should_stop(&self) -> bool {
+        !self.parser_failed && self.parser.should_stop()
     }
 
     /// Flush parser state at end-of-stream and close any remaining open calls.
@@ -229,12 +235,11 @@ fn push_piece_delta(
 /// Wrap one decoded-text stream into the internal unified assistant stream.
 #[try_stream]
 pub(crate) async fn unified_event_stream(
-    decoded_stream: impl DecodedTextEventStream,
+    mut decoded_stream: impl DecodedTextEventStream + Unpin,
     parser: Box<dyn UnifiedParser>,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
-    pin_mut!(decoded_stream);
-
+    let mut usage = TokenUsage::default();
     let mut state = UnifiedParserState::new(parser);
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
@@ -243,6 +248,7 @@ pub(crate) async fn unified_event_stream(
                 prompt_token_ids,
                 prompt_logprobs,
             } => {
+                usage.prompt_token_count = prompt_token_ids.len();
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
                     prompt_logprobs,
@@ -253,11 +259,14 @@ pub(crate) async fn unified_event_stream(
                 decoded,
                 sampled:
                     SampledDelta {
+                        cached_token_count,
                         token_ids,
                         logprobs,
                     },
                 finished,
             } => {
+                usage.output_token_count += token_ids.len();
+                usage.cached_token_count = cached_token_count;
                 for next in state.process_delta(decoded)? {
                     y.yield_ok(next).await;
                 }
@@ -268,21 +277,35 @@ pub(crate) async fn unified_event_stream(
                     })
                     .await;
                 }
-                if let Some(finished) = finished {
-                    for next in state.finish()? {
-                        y.yield_ok(next).await;
-                    }
-                    y.yield_ok(AssistantEvent::Done {
-                        usage: ChatTokenUsage {
-                            engine: finished.usage,
-                            reasoning_tokens: state.reasoning_tokens,
-                        },
-                        finish_reason: finished.finish_reason,
-                        kv_transfer_params: finished.kv_transfer_params,
-                        ec_transfer_params: finished.ec_transfer_params,
-                    })
-                    .await;
+                if finished.is_none() && !state.should_stop() {
+                    continue;
                 }
+                for next in state.finish()? {
+                    y.yield_ok(next).await;
+                }
+                let (finish_reason, kv_transfer_params, ec_transfer_params) =
+                    if let Some(finished) = finished {
+                        usage = finished.usage;
+                        (
+                            finished.finish_reason,
+                            finished.kv_transfer_params,
+                            finished.ec_transfer_params,
+                        )
+                    } else {
+                        AbortCause::StopStringMatched.drop_as(decoded_stream);
+                        (FinishReason::Stop(None), None, None)
+                    };
+                y.yield_ok(AssistantEvent::Done {
+                    usage: ChatTokenUsage {
+                        engine: usage,
+                        reasoning_tokens: state.reasoning_tokens,
+                    },
+                    finish_reason,
+                    kv_transfer_params,
+                    ec_transfer_params,
+                })
+                .await;
+                return Ok(());
             }
         }
     }
@@ -499,6 +522,102 @@ mod tests {
             engine: irwkv_llm::TokenUsage::default(),
             reasoning_tokens,
         }
+    }
+
+    #[tokio::test]
+    async fn rwkv_early_stop_drops_decoded_stream_before_done() {
+        use std::sync::{Arc, Mutex};
+
+        use futures::pin_mut;
+        use irwkv_engine_core_client::AbortCause;
+        use irwkv_llm::{FinishReason, TokenUsage};
+        use irwkv_parser::tool::{RwkvToolParser, ToolParser as _};
+        use irwkv_parser::unified::CombinedParser;
+        use irwkv_text::output::{
+            DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, SampledDelta,
+        };
+
+        struct RecordDrop(Arc<Mutex<Option<AbortCause>>>);
+        impl Drop for RecordDrop {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = Some(AbortCause::current());
+            }
+        }
+
+        let dropped = Arc::new(Mutex::new(None));
+        let guard = RecordDrop(dropped.clone());
+        let logprobs = DecodedLogprobs {
+            positions: vec![DecodedPositionLogprobs { entries: vec![] }],
+        };
+        let mut updates = [
+            DecodedTextEvent::Start {
+                prompt_token_ids: Arc::from([1, 2, 3]),
+                prompt_logprobs: None,
+            },
+            DecodedTextEvent::TextDelta {
+                decoded: DecodedText::unattributed("<tool_call>"),
+                sampled: SampledDelta {
+                    cached_token_count: 2,
+                    token_ids: vec![4, 5],
+                    logprobs: None,
+                },
+                finished: None,
+            },
+            DecodedTextEvent::TextDelta {
+                decoded: DecodedText::unattributed(
+                    r#"{"name":"bash","input":{}}</tool_call> Q: OBSERVATION:"#,
+                ),
+                sampled: SampledDelta {
+                    cached_token_count: 2,
+                    token_ids: vec![6],
+                    logprobs: Some(logprobs.clone()),
+                },
+                finished: None,
+            },
+        ]
+        .into_iter();
+        let decoded = stream::iter(std::iter::from_fn(move || {
+            let _ = &guard;
+            Some(Ok(updates.next().expect("read past the tool boundary")))
+        }));
+        let tool = RwkvToolParser::create(&[]).unwrap();
+        let parser = CombinedParser::new(None, Some(tool));
+        let events = unified_event_stream(decoded, Box::new(parser));
+        pin_mut!(events);
+        let mut emitted = Vec::new();
+        loop {
+            let event = events.next().await.expect("missing Done").unwrap();
+            if let AssistantEvent::Done {
+                usage,
+                finish_reason,
+                ..
+            } = event
+            {
+                assert_eq!(
+                    *dropped.lock().unwrap(),
+                    Some(AbortCause::StopStringMatched)
+                );
+                assert_eq!(finish_reason, FinishReason::Stop(None));
+                assert_eq!(
+                    usage.engine,
+                    TokenUsage {
+                        prompt_token_count: 3,
+                        output_token_count: 3,
+                        cached_token_count: 2,
+                    }
+                );
+                assert!(events.next().await.is_none());
+                break;
+            }
+            emitted.push(event);
+        }
+        assert!(matches!(&emitted[..], [
+            AssistantEvent::Start { .. },
+            AssistantEvent::LogprobsDelta { .. },
+            AssistantEvent::ToolCallStart { name, .. },
+            AssistantEvent::ToolCallArgumentsDelta { delta },
+            AssistantEvent::LogprobsDelta { token_ids, logprobs: Some(probs) },
+        ] if name == "bash" && delta == "{}" && token_ids == &[6] && probs == &logprobs));
     }
 
     #[tokio::test]

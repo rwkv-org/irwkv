@@ -64,6 +64,12 @@ class ToolParser:
     # ``IRWKV_ENFORCE_STRICT_TOOL_CALLING=0`` still disables structural tags.
     default_tool_strict_level: ToolStrictLevel | None = None
     engine_based_streaming: bool = False
+    supports_early_stop: bool = False
+
+    @property
+    def should_stop(self) -> bool:
+        """Whether the current turn is complete before the engine stops."""
+        return False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
