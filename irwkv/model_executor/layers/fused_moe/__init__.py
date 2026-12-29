@@ -16,7 +16,7 @@ def _get_moe_layer(
     num_experts: int,
     top_k: int,
     intermediate_size: int,
-    precision: str,
+    backend_key: str,
     hidden_size: int,
     token_capacity: int,
     _stream_handle: int,
@@ -26,6 +26,7 @@ def _get_moe_layer(
     from flashinfer.fused_moe import (
         BackendOptions,
         CuTileFp8PerTensorBf16Config,
+        CuTileNvfp4Bf16Config,
         ExecutionConfig,
         ExpertConfig,
         MoEConfig,
@@ -37,12 +38,18 @@ def _get_moe_layer(
         SM12xNvfp4Bf16Config,
     )
 
-    candidate: CuTileFp8PerTensorBf16Config | SM12xNvfp4Bf16Config
-    if precision == "fp8":
+    candidate: (
+        CuTileFp8PerTensorBf16Config | CuTileNvfp4Bf16Config | SM12xNvfp4Bf16Config
+    )
+    if backend_key == "cutile_fp8_per_tensor":
         candidate = CuTileFp8PerTensorBf16Config()
         weight_format = QuantFormat.FP8PerTensor
     else:
-        candidate = SM12xNvfp4Bf16Config()
+        candidate = (
+            CuTileNvfp4Bf16Config()
+            if backend_key == "cutile_nvfp4"
+            else SM12xNvfp4Bf16Config()
+        )
         weight_format = QuantFormat.NVFP4
 
     try:
@@ -58,7 +65,7 @@ def _get_moe_layer(
             device=device,
         )
     except RuntimeError:
-        if precision == "fp8":
+        if weight_format == QuantFormat.FP8PerTensor:
             return None
         raise
 
@@ -153,7 +160,16 @@ def fused_moe(
         assert up_global_scale is not None and down_global_scale is not None
         weights["w1_global_scale"] = up_global_scale
         weights["w2_global_scale"] = down_global_scale
-        backend_key = "sm12x_nvfp4_bf16"
+        if expert_weight_only:
+            backend_key = "cutile_nvfp4"
+            # cuTile exposes the existing swizzled 128x4 scale tiles as a 5D view.
+            for key in ("w1_scale", "w2_scale"):
+                experts, rows, groups = weights[key].shape
+                weights[key] = weights[key].view(
+                    experts, rows // 128, groups // 4, 32, 16
+                )
+        else:
+            backend_key = "sm12x_nvfp4_bf16"
     else:
         backend_key = "cutile_fp8_per_tensor"
 
@@ -165,7 +181,7 @@ def fused_moe(
         num_experts,
         topk_ids.shape[1],
         intermediate_size,
-        precision,
+        backend_key,
         hidden,
         token_capacity,
         torch.cuda.current_stream(hidden_states.device).cuda_stream,

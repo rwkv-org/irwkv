@@ -83,20 +83,22 @@ For RWKV-7S rollouts, pass `hf_overrides={"expert_weight_only": True}` to
 `LLM` or use `--hf-overrides '{"expert_weight_only":true}'` on the CLI.
 With `--quantization fp8`, all routed experts use FlashInfer W8A16.
 With `--quantization nvfp4_mixed`, interior layers use W4A16 and the configured
-edge layers use W8A16. Both keep activations, TimeMix projections and shared
-experts in BF16. Loading and online updates accept BF16 dense weights alongside
-either BF16 expert weights or packed expert weights with their scales.
+edge layers use W8A16. Both use FlashInfer cuTile with BF16 inputs, FP32
+accumulation and BF16 outputs for each expert projection. TimeMix projections
+and shared experts stay in BF16. Loading and online updates accept BF16 dense
+weights alongside either BF16 expert weights or packed expert weights with
+their scales.
 
-W8A16 requires FlashInfer cuTile support, including a compatible `tileiras`
-compiler. If unavailable, this mode raises an error. The default quantization
-and fallback behavior is unchanged when the override is omitted.
+Both formats require FlashInfer cuTile. On SM12x, W4A16 needs `tileiras` 13.3
+or later to unpack NVFP4 weights. If cuTile is unavailable, this mode raises
+an error. Omitting the override preserves the default backends and fallbacks.
 
 On GB10 with the CUDA 13.0 PyTorch build, the following installs the cuTile
 compiler in the project environment while keeping the existing CUDA runtime.
 
 ```bash
-uv pip install nvidia-cuda-tileiras==13.2.86 nvidia-cuda-nvcc==13.2.86 \
-    nvidia-nvvm==13.2.86 nvidia-cuda-crt==13.2.86
+uv pip install nvidia-cuda-tileiras==13.4.92 nvidia-cuda-nvcc==13.4.92 \
+    nvidia-nvvm==13.4.92 nvidia-cuda-crt==13.4.92
 ```
 
 ### Returning routed experts
