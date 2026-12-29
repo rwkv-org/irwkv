@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from itertools import islice
 from typing import Any
 
@@ -174,12 +175,31 @@ class Rwkv7sExperts(nn.Module):
         intermediate = config.moe_intermediate_size
         self.precision = precision
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
+        rank = getattr(config, "expert_lora_rank", 0)
+        if type(rank) is not int or rank < 0:
+            raise ValueError("expert_lora_rank must be a nonnegative integer")
+        self.expert_lora_scale = getattr(config, "expert_lora_scale", 1.0)
+        if rank:
+            if not self.expert_weight_only:
+                raise ValueError("expert_lora_rank requires expert_weight_only=True")
+            if type(self.expert_lora_scale) not in (int, float) or not math.isfinite(
+                self.expert_lora_scale
+            ):
+                raise ValueError("expert_lora_scale must be a finite number")
         # Consume each projection before the transfer buffer is reused.
         self._load_weights_in_place = True
         for name, rows, cols in (
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
         ):
+            if rank:
+                for suffix, shape in (("a", (rank, cols)), ("b", (rows, rank))):
+                    factor = nn.Parameter(
+                        torch.zeros(experts, *shape, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    )
+                    set_weight_attrs(factor, {"dummy_weight_value": 0.0})
+                    self.register_parameter(f"{name}_lora_{suffix}", factor)
             if precision == "fp8":
                 _register_fp8_weight(self, name, (experts, rows, cols), per_expert=True)
             elif precision == "nvfp4":
@@ -240,6 +260,11 @@ class Rwkv7sExperts(nn.Module):
             down_scale=getattr(self, "down_proj_scale", None),
             up_global_scale=getattr(self, "up_proj_global_scale", None),
             down_global_scale=getattr(self, "down_proj_global_scale", None),
+            up_proj_lora_a=getattr(self, "up_proj_lora_a", None),
+            up_proj_lora_b=getattr(self, "up_proj_lora_b", None),
+            down_proj_lora_a=getattr(self, "down_proj_lora_a", None),
+            down_proj_lora_b=getattr(self, "down_proj_lora_b", None),
+            expert_lora_scale=self.expert_lora_scale,
         )
 
 

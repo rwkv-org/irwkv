@@ -1016,7 +1016,7 @@ def test_lora_registers_fp32_peft_adapters_loaded_in_place() -> None:
         assert torch.equal(param, weights[name])
 
 
-def _tiny_rwkv7s_model(monkeypatch, lora):
+def _tiny_rwkv7s_model(monkeypatch, lora, *, quantization=None, **kwargs):
     from transformers import Rwkv7sConfig
 
     from irwkv.model_executor.models.rwkv7s import Rwkv7sForCausalLM
@@ -1029,10 +1029,99 @@ def _tiny_rwkv7s_model(monkeypatch, lora):
     config.num_speculative_tokens = 0
     config.model_config.max_model_len = 128
     config.model_config.enable_prompt_embeds = True
+    config.model_config.quantization = quantization
     config.model_config.hf_config = Rwkv7sConfig(
-        hidden_size=128, vocab_size=256, num_hidden_layers=1, rwkv_lora=lora
+        hidden_size=128, vocab_size=256, num_hidden_layers=1, rwkv_lora=lora, **kwargs
     )
     return Rwkv7sForCausalLM(irwkv_config=config)
+
+
+@pytest.mark.usefixtures("_single_rank")
+@pytest.mark.parametrize(("mode", "edge_layers"), [("direct", 1), ("layerwise", 0)])
+@torch.no_grad()
+def test_rwkv7s_expert_lora_reload_preserves_packed_base(
+    monkeypatch, mode, edge_layers
+):
+    from irwkv.model_executor.model_loader.utils import get_missing_weights
+
+    monkeypatch.setenv("IRWKV_RELOAD_MODE", mode)
+    model = _tiny_rwkv7s_model(
+        monkeypatch,
+        None,
+        quantization="nvfp4_mixed",
+        expert_weight_only=True,
+        low_precision_edge_layers=edge_layers,
+        num_experts=2,
+        moe_intermediate_size=256,
+        expert_lora_rank=4,
+        expert_lora_scale=0.5,
+    )
+    record_metadata_for_reloading(model)
+    experts = model.model.layers[0].mlp.experts
+    prefix = "model.layers.0.mlp.experts."
+    factors = {
+        prefix + name: torch.full(shape, i, dtype=torch.bfloat16)
+        for i, (name, shape) in enumerate(
+            {
+                "up_proj_lora_a": (2, 4, 128),
+                "up_proj_lora_b": (2, 256, 4),
+                "down_proj_lora_a": (2, 4, 256),
+                "down_proj_lora_b": (2, 128, 4),
+            }.items(),
+            1,
+        )
+    }
+    base = {
+        prefix + name: torch.full_like(t, 2)
+        for name, t in experts.state_dict().items()
+        if prefix + name not in factors
+    }
+    checkpoint = dict(base)
+    if edge_layers:
+        checkpoint.update({k: -v for k, v in factors.items()})
+    assert model.load_weights(checkpoint.items()) == set(checkpoint)
+    params = set(dict(model.named_parameters())) - factors.keys()
+    assert not get_missing_weights(model, params)
+    first = next(iter(factors))
+    assert get_missing_weights(model, params | {first}) == factors.keys() - {first}
+    for name, value in factors.items():
+        expected = -value if edge_layers else torch.zeros_like(value)
+        torch.testing.assert_close(model.get_parameter(name), expected)
+    record_checkpoint_layout(model)
+    model.process_weights_after_loading()
+    pointers = {k: v.data_ptr() for k, v in experts.state_dict().items()}
+    config = SimpleNamespace(
+        dtype=torch.bfloat16, word_embeddings_untied_by_checkpoint=False
+    )
+    start_reload(model)
+    assert model.load_weights([(first, factors[first])]) == {first}
+    with pytest.raises(ValueError, match="missing.*lora"):
+        finish_reload(model, config, torch.device("cpu"))
+
+    start_reload(model)
+    for name, value in factors.items():
+        assert model.load_weights([(name, value)]) == {name}
+    finish_reload(model, config, torch.device("cpu"))
+    restored = base | factors
+    for name, tensor in experts.state_dict().items():
+        assert tensor.data_ptr() == pointers[name]
+        torch.testing.assert_close(tensor, restored[prefix + name], atol=0, rtol=0)
+
+    start_reload(model)
+    packed = prefix + "up_proj"
+    model.load_weights([(packed, base[packed])])
+    with pytest.raises(ValueError, match="missing.*up_proj_scale"):
+        finish_reload(model, config, torch.device("cpu"))
+
+    # Level-2 sleep discards parameters. IPC resends packed bases and factors.
+    for param in experts.parameters():
+        param.zero_()
+    start_reload(model)
+    assert model.load_weights(restored.items()) == set(restored)
+    finish_reload(model, config, torch.device("cpu"))
+    for name, tensor in experts.state_dict().items():
+        assert tensor.data_ptr() == pointers[name]
+        torch.testing.assert_close(tensor, restored[prefix + name], atol=0, rtol=0)
 
 
 @pytest.mark.usefixtures("_single_rank")
@@ -3000,6 +3089,65 @@ def _require_rwkv7s_moe(precision, expert_weight_only):
             pytest.skip("FlashInfer BF16 cuTile MoE is unsupported on this device")
         if not is_cuda_tile_available():
             pytest.skip("FlashInfer weight-only MoE requires the cuTile compiler")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize(("precision", "tokens"), [("fp8", 3), ("nvfp4", 65)])
+@torch.inference_mode()
+def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens):
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    _require_rwkv7s_moe(precision, True)
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        moe_intermediate_size=256,
+        expert_weight_only=True,
+        expert_lora_rank=16,
+        expert_lora_scale=0.5,
+    )
+    with torch.device("cuda"):
+        experts = Rwkv7sExperts(config, precision=precision)
+        # Rounding this gain to BF16 before squaring would erase the increment.
+        gain = 1 + 2**-9
+        for name, width in (("up_proj", 128), ("down_proj", 256)):
+            multiplier = (gain if name == "up_proj" else 1) / width
+            weight = experts.get_parameter(name)
+            scale = experts.get_buffer(name + "_scale")
+            if precision == "nvfp4":
+                weight.fill_(0x22)  # Two E2M1 ones.
+                scale.fill_(0.5)
+                experts.get_buffer(name + "_global_scale").fill_(2 * multiplier)
+            else:
+                weight.fill_(1)
+                scale.fill_(multiplier)
+        values = (torch.arange(tokens) % 3 - 1).float()
+        hidden = values[:, None].expand(-1, 128).contiguous().bfloat16()
+        ids = (torch.arange(tokens)[:, None] + torch.tensor([3, 1])) % 4
+        weights = torch.tensor([[0.25, 0.75]]).repeat(tokens, 1)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        experts(hidden, ids, weights)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = experts(hidden, ids, weights)
+    graph.replay()
+    expected = (hidden.float() * gain).relu().square().bfloat16()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    # Rank-one updates select the first column of each constant input row.
+    for name in ("up_proj", "down_proj"):
+        experts.get_parameter(name + "_lora_a")[:, 0, 0] = 1
+    gains = torch.arange(4, device="cuda", dtype=torch.bfloat16)
+    experts.up_proj_lora_b[:, :, 0] = gains[:, None]
+    experts.down_proj_lora_b[:, :, 0] = -1
+    ids.add_(1).remainder_(4)
+    graph.replay()
+    up = (values[:, None] * (gain + 0.5 * ids)).relu().square().bfloat16()
+    expected = (0.5 * up.float() * weights).sum(1, keepdim=True).bfloat16()
+    torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")

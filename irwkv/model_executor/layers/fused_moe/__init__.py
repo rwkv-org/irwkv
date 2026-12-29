@@ -8,6 +8,7 @@ import torch
 
 if TYPE_CHECKING:
     from flashinfer.fused_moe import MoELayer
+    from flashinfer.fused_moe.cutile.moe import Workspace
 
 
 @lru_cache(maxsize=64)
@@ -117,6 +118,143 @@ def _cutlass_fp8_moe(
     )[0]
 
 
+@lru_cache(maxsize=64)
+def _get_lora_workspace(
+    device: torch.device,
+    num_experts: int,
+    top_k: int,
+    width: int,
+    token_capacity: int,
+    block_size: int,
+    _stream_handle: int,
+) -> tuple["Workspace", torch.Tensor]:
+    from flashinfer.fused_moe.cutile import moe
+
+    # Only allocate routing metadata. Both projections reuse one FP32 buffer.
+    workspace = moe.allocate_workspace(
+        num_tokens=token_capacity,
+        hidden_size=0,
+        intermediate_size=0,
+        num_experts=num_experts,
+        top_k=top_k,
+        is_gated=False,
+        block_sizes=(block_size,),
+        device=device,
+        allocate_activation_output=False,
+    )
+    scratch = torch.empty(
+        token_capacity * top_k * width, dtype=torch.float32, device=device
+    )
+    return workspace, scratch
+
+
+def _cutile_lora_moe(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    weights: dict[str, torch.Tensor],
+    precision: str,
+    up_lora: tuple[torch.Tensor, torch.Tensor],
+    down_lora: tuple[torch.Tensor, torch.Tensor],
+    scaling: float,
+) -> torch.Tensor:
+    import cuda.tile as ct
+    from flashinfer.fused_moe.cutile import fp4, fp8, moe
+    from flashinfer.fused_moe.cutile.indexing import needs_int64_indexing
+    from flashrwkv2 import infer_cmix_routed_lora_bf16
+
+    tokens, hidden = hidden_states.shape
+    top_k = topk_ids.shape[1]
+    assignments = tokens * top_k
+    experts, intermediate, _ = up_lora[1].shape
+    stream = torch.cuda.current_stream(hidden_states.device)
+    block_size = 16 if assignments <= 16 * experts else 32
+    workspace, scratch = _get_lora_workspace(
+        hidden_states.device,
+        experts,
+        top_k,
+        max(intermediate, hidden),
+        1 << max(6, (tokens - 1).bit_length()),
+        block_size,
+        stream.cuda_stream,
+    )
+    routing = moe._permute(topk_ids, experts, block_size, workspace)
+    config = moe.GemmConfig(tile_n=128, tile_k=128, occupancy=2)
+    x = hidden_states
+    for key, (a, b), k, relu_squared in (
+        ("w1", up_lora, top_k, True),
+        ("w2", down_lora, 1, False),
+    ):
+        # Unsorted output keeps each route in its original token/top-k slot.
+        base = scratch[: assignments * b.shape[1]].view(assignments, b.shape[1])
+        if precision == "nvfp4":
+            fp4._grouped_gemm_w4a16_launch(
+                x,
+                weights[key],
+                weights[f"{key}_scale"],
+                weights[f"{key}_global_scale"],
+                *routing,
+                base,
+                top_k=k,
+                block_size=block_size,
+                config=config,
+                scale_block_size=16,
+            )
+        elif precision == "fp8":
+            fp8.grouped_gemm(
+                x,
+                workspace.activation_out,
+                weights[key],
+                weights[f"{key}_scale"],
+                *routing,
+                base,
+                top_k=k,
+                block_size=block_size,
+                config=config,
+                activation_fp8=False,
+                block_scaled=False,
+                weight_fp4=False,
+            )
+        else:
+            moe._grouped_gemm(
+                x,
+                weights[key],
+                *routing,
+                base,
+                top_k=k,
+                block_size=block_size,
+                config=config,
+            )
+        x = infer_cmix_routed_lora_bf16(
+            x,
+            base,
+            a,
+            b,
+            *routing,
+            block_size=block_size,
+            top_k=k,
+            scaling=scaling,
+            relu_squared=relu_squared,
+        )
+
+    output = torch.empty_like(hidden_states)
+    tile_h = moe._combine_tile_h(tokens, hidden)
+    ct.launch(
+        stream,
+        (tokens, (hidden + tile_h - 1) // tile_h),
+        moe._combine_i64 if needs_int64_indexing(x, output) else moe._combine,
+        (
+            x.reshape(-1),
+            topk_weights.reshape(-1),
+            output.view(-1),
+            top_k,
+            hidden,
+            tile_h,
+        ),
+    )
+    return output
+
+
 def fused_moe(
     hidden_states: torch.Tensor,
     up_proj: torch.Tensor,
@@ -130,6 +268,11 @@ def fused_moe(
     down_scale: torch.Tensor | None = None,
     up_global_scale: torch.Tensor | None = None,
     down_global_scale: torch.Tensor | None = None,
+    up_proj_lora_a: torch.Tensor | None = None,
+    up_proj_lora_b: torch.Tensor | None = None,
+    down_proj_lora_a: torch.Tensor | None = None,
+    down_proj_lora_b: torch.Tensor | None = None,
+    expert_lora_scale: float = 1.0,
 ) -> torch.Tensor:
     """Run a routed MLP with squared ReLU on BF16 activations."""
     num_tokens, hidden = hidden_states.shape
@@ -183,6 +326,20 @@ def fused_moe(
                 )
         else:
             backend_key = "sm12x_nvfp4_bf16"
+
+    if up_proj_lora_a is not None:
+        assert up_proj_lora_b is not None
+        assert down_proj_lora_a is not None and down_proj_lora_b is not None
+        return _cutile_lora_moe(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            weights,
+            precision,
+            (up_proj_lora_a, up_proj_lora_b),
+            (down_proj_lora_a, down_proj_lora_b),
+            expert_lora_scale,
+        )
 
     num_experts, intermediate_size, _ = up_proj.shape
     # Keep FlashInfer's default tuning range for normal batches.

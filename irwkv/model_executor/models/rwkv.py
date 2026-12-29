@@ -1197,6 +1197,11 @@ class RwkvForCausalLM(
                     "merged_weight", layer.weight.new_empty(0), persistent=False
                 )
                 self._merged_lora_layers[name] = layer
+        self._expert_lora_weights = {
+            name
+            for name, _ in self.named_parameters()
+            if name.endswith(("_proj_lora_a", "_proj_lora_b"))
+        }
         self._quantized_weights = {
             name: (
                 param.dtype,
@@ -1262,7 +1267,7 @@ class RwkvForCausalLM(
         if weight_update_active():
             self._reload_names.update(loaded)
         else:
-            self._verify_quantized_weights(loaded)
+            self._verify_checkpoint_weights(loaded)
             if self._weights_processed:
                 self.merge_lora_weights(loaded)
         return loaded
@@ -1306,7 +1311,11 @@ class RwkvForCausalLM(
             target.copy_(quantized)
             scales.copy_(row_scale.squeeze(-1))
 
-    def _verify_quantized_weights(self, loaded: set[str]) -> None:
+    def _verify_checkpoint_weights(self, loaded: set[str]) -> None:
+        if not self._expert_lora_weights.isdisjoint(loaded):
+            missing = self._expert_lora_weights - loaded
+            if missing:
+                raise ValueError(f"Expert LoRA update is missing {sorted(missing)}")
         for weight, (_, scale_names) in self._quantized_weights.items():
             names = (weight, *scale_names)
             if any(name in loaded for name in names):
@@ -1322,8 +1331,12 @@ class RwkvForCausalLM(
             for name, _ in self.named_parameters()
             if name.endswith((".lora_A.weight", ".lora_B.weight"))
         }
-        # A base checkpoint can omit the zero-initialized adapter as a whole.
-        return adapter_weights if adapter_weights.isdisjoint(loaded_weights) else set()
+        # Dense and routed adapters can each be omitted as a whole.
+        if not adapter_weights.isdisjoint(loaded_weights):
+            adapter_weights.clear()
+        if self._expert_lora_weights.isdisjoint(loaded_weights):
+            adapter_weights.update(self._expert_lora_weights)
+        return adapter_weights
 
     def abort_reload(self) -> None:
         self._reload_names.clear()
@@ -1361,7 +1374,7 @@ class RwkvForCausalLM(
         loaded = self._reload_names if self._weights_processed else None
         try:
             if loaded is not None:
-                self._verify_quantized_weights(loaded)
+                self._verify_checkpoint_weights(loaded)
             if loaded is not None and get_pp_group().is_first_rank:
                 norm_changed = any(
                     name.startswith("model.embedding_norm.") for name in loaded
