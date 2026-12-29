@@ -49,7 +49,7 @@ def finish_reload(
         try:
             finalize_layerwise_reload(model, model_config)
         except BaseException:
-            abort_layerwise_reload(model)
+            abort_reload(model)
             raise
         if hasattr(model, "process_weights_after_loading"):
             model.process_weights_after_loading()

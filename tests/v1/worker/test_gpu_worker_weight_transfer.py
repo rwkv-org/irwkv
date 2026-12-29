@@ -49,6 +49,7 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: IrwkvConfig | None = None
         self.lora_hooks: list[str] = []
+        self.recurrent_resets = 0
 
     def reload_weights(self) -> None:
         self.seen_config = get_current_irwkv_config()
@@ -58,6 +59,9 @@ class _RecordingModelRunner:
 
     def reset_lora_state(self) -> None:
         self.lora_hooks.append("refresh")
+
+    def reset_recurrent_state(self) -> None:
+        self.recurrent_resets += 1
 
 
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
@@ -95,6 +99,7 @@ def test_start_update_finish_delegates_to_engine(monkeypatch):
 
     Worker.finish_weight_update(worker)
     assert worker.model_runner.lora_hooks == ["deactivate", "refresh"]
+    assert worker.model_runner.recurrent_resets == 1
     assert engine.finished is True
     assert engine.reset_count == 1
     assert worker._weight_update_active is False
