@@ -1305,6 +1305,9 @@ class RwkvForCausalLM(
         # A base checkpoint can omit the zero-initialized adapter as a whole.
         return adapter_weights if adapter_weights.isdisjoint(loaded_weights) else set()
 
+    def abort_reload(self) -> None:
+        self._reload_names.clear()
+
     def process_weights_after_loading(self) -> None:
         embedding_name = "model.embed_tokens.weight"
         loaded = self._reload_names if self._weights_processed else None
