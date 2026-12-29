@@ -2783,6 +2783,27 @@ def test_rwkv7s_fused_moe_empty_tokens():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_rwkv7s_expert_weight_only_rejects_fp8_activation_fallback(monkeypatch):
+    from irwkv.model_executor.layers import fused_moe
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        moe_intermediate_size=128,
+        expert_weight_only=True,
+    )
+    monkeypatch.setattr(fused_moe, "_get_moe_layer", lambda *args: None)
+    with torch.device("cuda"):
+        experts = Rwkv7sExperts(config, precision="fp8")
+        hidden = torch.zeros(1, 128, dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 1]])
+        weights = torch.tensor([[0.5, 0.5]])
+    with pytest.raises(RuntimeError, match="expert_weight_only.*W8A16"):
+        experts(hidden, ids, weights)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("num_tokens", [8, 49, 257, 2049])
 @pytest.mark.parametrize("precision", ["bf16", "fp8", "nvfp4"])
 @torch.inference_mode()
@@ -2862,8 +2883,15 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, precision):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize(
-    ("architecture", "quantization"),
-    [("rwkv7", "fp8"), ("rwkv7s", None), ("rwkv7s", "fp8"), ("rwkv7s", "nvfp4_mixed")],
+    ("architecture", "quantization", "expert_weight_only", "expected_quantized"),
+    [
+        ("rwkv7", "fp8", False, 8),
+        ("rwkv7s", None, False, 0),
+        ("rwkv7s", "fp8", False, 32),
+        ("rwkv7s", "nvfp4_mixed", False, 32),
+        ("rwkv7s", "fp8", True, 8),
+        ("rwkv7s", "nvfp4_mixed", True, 8),
+    ],
 )
 @pytest.mark.parametrize("num_tokens", [8, 49])
 @pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
@@ -2874,6 +2902,8 @@ def test_rwkv_graph_and_checkpoint_reload(
     monkeypatch,
     architecture,
     quantization,
+    expert_weight_only,
+    expected_quantized,
     num_tokens,
     reload_mode,
 ):
@@ -2887,6 +2917,11 @@ def test_rwkv_graph_and_checkpoint_reload(
         and torch.cuda.get_device_capability() not in ((12, 0), (12, 1))
     ):
         pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
+    if expert_weight_only:
+        from flashinfer.cutile import is_cuda_tile_available
+
+        if not is_cuda_tile_available():
+            pytest.skip("FlashInfer W8A16 requires the cuTile compiler")
     monkeypatch.setenv("IRWKV_RELOAD_MODE", reload_mode)
     device = torch.device("cuda")
     model_cls = RwkvForCausalLM if architecture == "rwkv7" else Rwkv7sForCausalLM
@@ -2894,8 +2929,12 @@ def test_rwkv_graph_and_checkpoint_reload(
     batch_size = num_tokens if decode else 1
     max_seqlen = 1 if decode else num_tokens
 
+    lora = None
+    if expert_weight_only:
+        lora = {**_LORA, "target_modules": ["r_proj"], "use_nora": False}
+
     def make_model(quantization):
-        config = _tiny_model_irwkv_config(None)
+        config = _tiny_model_irwkv_config(lora)
         config.model_config.quantization = quantization
         config.model_config.max_model_len = 128
         config.device_config.device = device
@@ -2904,6 +2943,8 @@ def test_rwkv_graph_and_checkpoint_reload(
         hf = config.model_config.hf_config
         hf.architecture_version = architecture
         if architecture == "rwkv7s":
+            if expert_weight_only and quantization:
+                hf.expert_weight_only = True
             hf.num_experts = 4
             hf.num_experts_per_tok = 2
             hf.num_hidden_layers = 4
@@ -3031,21 +3072,25 @@ def test_rwkv_graph_and_checkpoint_reload(
     quantized_count = sum(
         tensor.dtype in quantized_types for tensor in model.parameters()
     )
-    assert quantized_count == (
-        8 if architecture == "rwkv7" else 32 if quantization else 0
-    )
+    assert quantized_count == expected_quantized
     updates = {}
     for name, tensor in model.named_parameters():
         if tensor.dtype in quantized_types:
+            if expert_weight_only:
+                assert ".mlp.experts." in name
             updates[name] = weights[name] * -1.5
         else:
+            is_lora = ".lora_" in name
             dtype = (
                 torch.float32
-                if name.endswith((".gate.weight", ".loop_gate"))
+                if name.endswith((".gate.weight", ".loop_gate")) or is_lora
                 else torch.bfloat16
             )
             assert tensor.dtype == dtype, name
-            if name.endswith((".experts.up_proj", ".experts.down_proj")):
+            if expert_weight_only and (name.endswith("_proj.weight") or is_lora):
+                torch.testing.assert_close(tensor, weights[name], rtol=0, atol=0)
+                updates[name] = weights[name] * -1.5
+            elif name.endswith((".experts.up_proj", ".experts.down_proj")):
                 updates[name] = weights[name] * -1.5
 
     for name, tensor in model.named_buffers():
@@ -3075,6 +3120,7 @@ def test_rwkv_graph_and_checkpoint_reload(
         weight = runtime[name]
         packed[name] = weight.clone()
         if weight.dtype not in quantized_types:
+            torch.testing.assert_close(weight, update, rtol=0, atol=0)
             continue
 
         scale_name = f"{name}_scale"

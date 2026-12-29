@@ -28,6 +28,7 @@ from .rwkv import (
     _load_flashrwkv2,
     _load_quantized_scale,
     _register_fp8_weight,
+    _use_fp8_dense,
 )
 from .utils import extract_layer_index, make_empty_intermediate_tensors_factory
 
@@ -167,6 +168,7 @@ class Rwkv7sExperts(nn.Module):
         hidden = config.hidden_size
         intermediate = config.moe_intermediate_size
         self.precision = precision
+        self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
         for name, rows, cols in (
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
@@ -225,6 +227,7 @@ class Rwkv7sExperts(nn.Module):
             topk_weights,
             topk_ids,
             precision=self.precision,
+            expert_weight_only=self.expert_weight_only,
             up_scale=getattr(self, "up_proj_scale", None),
             down_scale=getattr(self, "down_proj_scale", None),
             up_global_scale=getattr(self, "up_proj_global_scale", None),
@@ -246,8 +249,7 @@ class Rwkv7sFeedForward(nn.Module):
                 "RWKV-7S low_precision_edge_layers must be a nonnegative integer."
             )
 
-        fp8 = quantization in ("fp8", "nvfp4_mixed")
-        precision = "fp8" if fp8 else "bf16"
+        precision = "fp8" if quantization in ("fp8", "nvfp4_mixed") else "bf16"
         if quantization == "nvfp4_mixed":
             layer_idx = extract_layer_index(prefix)
             if edge_layers <= layer_idx < config.num_hidden_layers - edge_layers:
@@ -257,7 +259,9 @@ class Rwkv7sFeedForward(nn.Module):
         self.gate = Rwkv7sTopkRouter(config)
         self.experts = Rwkv7sExperts(config, precision=precision)
         self.shared_experts = Rwkv7sMLP(
-            hidden, config.shared_expert_intermediate_size, fp8=fp8
+            hidden,
+            config.shared_expert_intermediate_size,
+            fp8=_use_fp8_dense(config, quantization),
         )
         self.s_emb = nn.Embedding(config.vocab_size, rank * rank)
         self.s1 = nn.Parameter(torch.empty(hidden, rank))
