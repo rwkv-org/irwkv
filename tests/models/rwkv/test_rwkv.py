@@ -2804,10 +2804,19 @@ def test_rwkv7s_expert_weight_only_rejects_fp8_activation_fallback(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize("num_tokens", [8, 49, 257, 2049])
-@pytest.mark.parametrize("precision", ["bf16", "fp8", "nvfp4"])
+@pytest.mark.parametrize(
+    ("precision", "num_tokens", "expert_weight_only"),
+    [
+        (precision, num_tokens, False)
+        for precision in ("bf16", "fp8", "nvfp4")
+        for num_tokens in (8, 49, 257, 2049)
+    ]
+    + [("nvfp4", 65, True)],
+)
 @torch.inference_mode()
-def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, precision):
+def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(
+    precision, num_tokens, expert_weight_only
+):
     from transformers.models.rwkv7s.configuration_rwkv7s import Rwkv7sConfig
     from transformers.models.rwkv7s.modeling_rwkv7s import Rwkv7sExperts as HfExperts
 
@@ -2823,7 +2832,16 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, precision):
     ):
         pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
 
-    config = Rwkv7sConfig(hidden_size=128, moe_intermediate_size=128, num_experts=60)
+    if expert_weight_only:
+        from flashinfer.cutile import is_cuda_tile_available
+
+        if not is_cuda_tile_available():
+            pytest.skip("FlashInfer W4A16 requires the cuTile compiler")
+        config = Rwkv7sConfig(hidden_size=256, moe_intermediate_size=192, num_experts=8)
+    else:
+        config = Rwkv7sConfig(
+            hidden_size=128, moe_intermediate_size=128, num_experts=60
+        )
     with torch.device("cuda"):
         experts = Rwkv7sExperts(config, precision=precision)
         reference = HfExperts(config).bfloat16()
@@ -2867,6 +2885,12 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(num_tokens, precision):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         experts(hidden, routes, weights)
+        if expert_weight_only:
+            # Switch backends on the same stream with the same packed weights.
+            experts.expert_weight_only = True
+            prefix = experts(hidden[:17], routes[:17], weights[:17]).clone()
+            output = experts(hidden, routes, weights)
+            torch.testing.assert_close(output[:17], prefix, rtol=0, atol=0)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
