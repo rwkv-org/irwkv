@@ -13,6 +13,8 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required for sampler flag tests", allow_module_level=True)
 
 from irwkv.sampling_params import SamplingParams
+from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from irwkv.v1.worker.gpu.model_states.rwkv import RwkvSampler
 from irwkv.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -30,18 +32,23 @@ class MockReasoningConfig:
     natural_reasoning_end_token_ids = [91]
 
 
-def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> Sampler:
+def _make_sampler(
+    custom_logits_processors: Sequence[LogitsProcessor] = (),
+    vocab_size: int = VOCAB_SIZE,
+) -> Sampler:
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
         max_num_batched_tokens=16,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
     )
     return Sampler(
-        irwkv_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
+        irwkv_config=SimpleNamespace(
+            reasoning_config=MockReasoningConfig(), speculative_config=None
+        ),
         max_num_reqs=4,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
         req_states=req_states,
         custom_logits_processors=custom_logits_processors,
@@ -118,3 +125,65 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("mode", ["raw_logprobs", "processed_logprobs"])
+def test_rwkv_sampled_logprobs_match_fused_head_ce(mode):
+    import flashrwkv2
+
+    generator = torch.Generator(device=DEVICE).manual_seed(123)
+    hidden = torch.randn(
+        4, 1, 128, device=DEVICE, dtype=torch.bfloat16, generator=generator
+    )
+    weight = torch.empty(4096, 128, device=DEVICE, dtype=torch.bfloat16)
+    weight.normal_(std=0.1, generator=generator)
+    logits = flashrwkv2.pretrain_head_linear_bf16(hidden[:, 0], weight)
+    sampler = RwkvSampler(_make_sampler(vocab_size=4096), torch.nn.Identity(), False)
+    sampler.logprobs_mode = mode
+    batch = InputBatch.make_dummy(4, 4, InputBuffers(4, 4, DEVICE))
+    for slot, req_id in enumerate(batch.req_ids):
+        sampler.stage_request(slot, req_id)
+        sampler.add_request(slot, SamplingParams(seed=slot, top_k=-1, logprobs=0))
+    sampler.apply_staged_writes()
+
+    output = sampler(logits, batch)
+    loss = flashrwkv2.pretrain_head_ce_bf16(hidden, weight, output.sampled_token_ids)
+    assert output.logprobs_tensors is not None
+    assert torch.equal(output.logprobs_tensors.logprobs, -loss)
+
+
+def test_rwkv_mixed_processed_logprobs_use_masked_logits_and_rapid_support():
+    import flashrwkv2
+
+    sampler = RwkvSampler(_make_sampler(), torch.nn.Identity(), False)
+    sampler.logprobs_mode = "processed_logprobs"
+    batch = InputBatch.make_dummy(4, 4, InputBuffers(4, 4, DEVICE))
+    batch.idx_mapping_np[:] = [2, 3, 0, 1]
+    batch.idx_mapping.copy_(torch.from_numpy(batch.idx_mapping_np))
+    params = [
+        SamplingParams(allowed_token_ids=[0, 1, 2], logprob_token_ids=[1, 3]),
+        SamplingParams(top_k=1, logprobs=1),
+        SamplingParams(temperature=0.5),
+        SamplingParams(top_k=-1, logprobs=2),
+    ]
+    for row, param in enumerate(params):
+        slot = int(batch.idx_mapping_np[row])
+        sampler.stage_request(slot, batch.req_ids[row])
+        sampler.add_request(slot, param)
+    sampler.apply_staged_writes()
+
+    logits = torch.arange(4 * VOCAB_SIZE, device=DEVICE, dtype=torch.float32)
+    logits = logits.view(4, -1) / 16 + 1024
+    masked = logits[[0, 3]]
+    masked[0, 3:] = -torch.inf
+    output = sampler(logits, batch)
+    result = output.logprobs_tensors
+    assert result is not None
+    ids = result.logprob_token_ids[[0, 3]]
+    assert torch.equal(ids[:, 0], output.sampled_token_ids[[0, 3], 0])
+    assert ids[:, 1:].tolist() == [[1, 3], [VOCAB_SIZE - 1, VOCAB_SIZE - 2]]
+    maximum, logsum = flashrwkv2.pretrain_head_logprob_stats(masked)
+    expected = (masked.gather(1, ids) - maximum[:, None]) - logsum[:, None]
+    assert torch.equal(result.logprobs[[0, 3]], expected)
+    assert output.sampled_token_ids[1, 0] == VOCAB_SIZE - 1
+    assert result.logprobs[1].tolist() == [0.0, 0.0, -torch.inf]
