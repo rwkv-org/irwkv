@@ -146,4 +146,7 @@ class WorkerLoRAManager:
             else:
                 a.copy_(weights.lora_a, non_blocking=True)
                 b.copy_(weights.lora_b, non_blocking=True)
+        self.model.merge_lora_weights(
+            active=adapter.loras if adapter is not None else None
+        )
         self.active = adapter_id
