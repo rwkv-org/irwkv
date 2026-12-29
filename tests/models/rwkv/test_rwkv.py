@@ -1016,14 +1016,91 @@ def test_lora_registers_fp32_peft_adapters_loaded_in_place() -> None:
         assert torch.equal(param, weights[name])
 
 
+def _tiny_rwkv7s_model(monkeypatch, lora):
+    from transformers import Rwkv7sConfig
+
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sForCausalLM
+
+    flash: Any = _fake_flashrwkv2()
+    flash.prepare_cmix_rosa_state = MagicMock()
+    flash.infer_head_linear_all_forward_varlen = torch.nn.functional.linear
+    monkeypatch.setitem(sys.modules, "flashrwkv2", flash)
+    config = _state_irwkv_config()
+    config.num_speculative_tokens = 0
+    config.model_config.max_model_len = 128
+    config.model_config.enable_prompt_embeds = True
+    config.model_config.hf_config = Rwkv7sConfig(
+        hidden_size=128, vocab_size=256, num_hidden_layers=1, rwkv_lora=lora
+    )
+    return Rwkv7sForCausalLM(irwkv_config=config)
+
+
 @pytest.mark.usefixtures("_single_rank")
-def test_lora_snapshots_switch_without_replacing_buffers(tmp_path) -> None:
+@pytest.mark.parametrize("mode", ["layerwise", "direct"])
+@pytest.mark.parametrize("use_nora", [False, True])
+@torch.no_grad()
+def test_rwkv7s_lora_reload_matches_folded_bf16(monkeypatch, mode, use_nora):
+    monkeypatch.setenv("IRWKV_RELOAD_MODE", mode)
+    lora = {**_LORA, "target_modules": ["lm_head"], "use_nora": use_nora}
+    model = _tiny_rwkv7s_model(monkeypatch, lora)
+    folded = _tiny_rwkv7s_model(monkeypatch, None)
+    generator = torch.Generator().manual_seed(42)
+    base = torch.randn(256, 128, dtype=torch.bfloat16, generator=generator)
+    a = torch.randn(4, 128, generator=generator)
+    a[:, 0] *= 1e-6
+    b = torch.randn(256, 4, generator=generator)
+    normalized = a / (a.norm(dim=0, keepdim=True) + 1e-6) if use_nora else a
+    # An identity input exposes every BF16 projection weight through compute_logits.
+    hidden = torch.eye(128, dtype=torch.bfloat16)
+    config = SimpleNamespace(
+        dtype=torch.bfloat16, word_embeddings_untied_by_checkpoint=False
+    )
+    for target in (model, folded):
+        record_metadata_for_reloading(target)
+        target.load_weights([("lm_head.weight", base)])
+        record_checkpoint_layout(target)
+        target.process_weights_after_loading()
+    head = model.lm_head
+    pointer = head.merged_weight.data_ptr()
+    for update in (b, -b):
+        expected = (base.float() + 2 * (update @ normalized)).bfloat16()
+        start_reload(model)
+        model.load_weights([("lm_head.lora_A.weight", a)])
+        model.load_weights([("lm_head.lora_B.weight", update)])
+        finish_reload(model, config, torch.device("cpu"))
+        start_reload(folded)
+        folded.load_weights([("lm_head.weight", expected)])
+        finish_reload(folded, config, torch.device("cpu"))
+        assert head.merged_weight.data_ptr() == pointer
+        assert torch.equal(head.weight, base)
+        torch.testing.assert_close(head.merged_weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            model.compute_logits(hidden), folded.compute_logits(hidden), atol=0, rtol=0
+        )
+    model.load_weights([("lm_head.lora_B.weight", torch.zeros_like(b))])
+    assert head.merged_weight.data_ptr() == pointer
+    assert torch.equal(head.merged_weight, base)
+
+
+@pytest.mark.usefixtures("_single_rank")
+@pytest.mark.parametrize("architecture", ["rwkv7", "rwkv7s"])
+def test_lora_snapshots_switch_without_replacing_buffers(
+    tmp_path, monkeypatch, architecture
+) -> None:
     from safetensors.torch import save_file
 
     from irwkv.lora.request import LoRARequest
     from irwkv.lora.worker_manager import WorkerLoRAManager
 
-    model = RwkvForCausalLM(irwkv_config=_tiny_model_irwkv_config(_LORA))
+    if architecture == "rwkv7s":
+        model = _tiny_rwkv7s_model(
+            monkeypatch, {**_LORA, "target_modules": ["lm_head"]}
+        )
+        model.load_weights([("lm_head.weight", torch.zeros_like(model.lm_head.weight))])
+        model.process_weights_after_loading()
+        merged = model.lm_head.merged_weight
+    else:
+        model = RwkvForCausalLM(irwkv_config=_tiny_model_irwkv_config(_LORA))
     manager = WorkerLoRAManager(model, max_cpu_loras=1)
     pointers = (
         model.lm_head.lora_A.weight.data_ptr(),
@@ -1053,13 +1130,17 @@ def test_lora_snapshots_switch_without_replacing_buffers(tmp_path) -> None:
             LoRARequest("tenant", index, str(path), load_inplace=index == 2)
         )
 
-    manager.set_active_adapter(1)
-    assert torch.all(model.lm_head.lora_B.weight == 1)
-    manager.set_active_adapter(2)
-    assert torch.all(model.lm_head.lora_B.weight == 2)
+    for index in (1, 2):
+        manager.set_active_adapter(index)
+        assert torch.all(model.lm_head.lora_B.weight == index)
+        if architecture == "rwkv7s":
+            # With rank four, normalized A rounds to 0.5 and the scale is 2.
+            assert torch.all(merged == 4 * index)
     assert manager.remove_adapter(1)
     manager.set_active_adapter(None)
     assert not model.lm_head.lora_B.weight.any()
+    if architecture == "rwkv7s":
+        assert not merged.any()
     assert pointers == (
         model.lm_head.lora_A.weight.data_ptr(),
         model.lm_head.lora_B.weight.data_ptr(),
@@ -1450,14 +1531,38 @@ def test_rapid_sampler_preserves_preempted_request_state(device) -> None:
     assert "request" not in sampler._preserved_requests
 
 
-def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
+def _cpu_rapid_sampler(monkeypatch, prefill_lens: list[int]) -> RwkvSampler:
+    def counts(sampled, seq_lens, cu_num_logits, slots, prefill_len):
+        ready = seq_lens >= prefill_len[slots]
+        return sampled * ready, (cu_num_logits.diff() - sampled) * ready
+
     monkeypatch.setattr(
-        "irwkv.v1.worker.gpu.model_states.rwkv.get_num_sampled_and_rejected",
-        lambda *args: (
-            torch.tensor([1, 0, 1, 1], dtype=torch.int32),
-            torch.zeros(4, dtype=torch.int32),
-        ),
+        "irwkv.v1.worker.gpu.sample.sampler.get_num_sampled_and_rejected", counts
     )
+    sampler = object.__new__(RwkvSampler)
+    sampler.compute_nans = False
+    sampler.return_sampling_mask = False
+    sampler.req_states = SimpleNamespace(
+        prefill_len=SimpleNamespace(gpu=torch.tensor(prefill_lens, dtype=torch.int32))
+    )
+    size = len(prefill_lens)
+    sampler._needs_logprobs = np.zeros(size, dtype=bool)
+    sampler._canonical_sampling = np.zeros(size, dtype=bool)
+    sampler.needs_logits_processing = np.zeros(size, dtype=bool)
+    for name, dtype in (("_active_rows", np.int64), ("_active_slots", np.int32)):
+        buffer = np.empty(size, dtype=dtype)
+        setattr(
+            sampler,
+            name,
+            SimpleNamespace(
+                np=buffer,
+                copy_to_uva=lambda size, buf=buffer: torch.from_numpy(buf[:size]),
+            ),
+        )
+    return sampler
+
+
+def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
     graph = object.__new__(_RwkvSamplingGraph)
     graph.hidden_states = torch.empty(4, 3)
     graph.slot_indices = torch.empty(4, dtype=torch.int32)
@@ -1473,25 +1578,12 @@ def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
     graph.sampled = torch.tensor([10, 11, 12, -1], dtype=torch.int32)
     graph.logits_graph = SimpleNamespace(replay=lambda: calls.append("logits"))
     graph.sample_graph = SimpleNamespace(replay=lambda: calls.append("sample"))
-    sampler = object.__new__(RwkvSampler)
-    sampler.compute_nans = False
-    sampler.get_logprobs_dims = lambda idx_mapping_np: None
-    sampler.needs_logits_processing = np.zeros(4, dtype=bool)
+    sampler = _cpu_rapid_sampler(monkeypatch, [1, 8, 2, 4])
     sampler._sampling_graphs = {4: graph}
-    active_rows = np.empty(4, dtype=np.int64)
-    active_slots = np.empty(4, dtype=np.int32)
     graph_cu_num_logits = np.full(5, -1, dtype=np.int32)
     sampler._graph_cu_num_logits = SimpleNamespace(
         np=graph_cu_num_logits,
         copy_to_uva=lambda size: torch.from_numpy(graph_cu_num_logits[:size].copy()),
-    )
-    sampler._active_rows = SimpleNamespace(
-        np=active_rows,
-        copy_to_uva=lambda size: torch.from_numpy(active_rows[:size]),
-    )
-    sampler._active_slots = SimpleNamespace(
-        np=active_slots,
-        copy_to_uva=lambda size: torch.from_numpy(active_slots[:size]),
     )
     sampler._presence_penalty = SimpleNamespace(gpu=torch.arange(4).float())
     sampler._frequency_penalty = SimpleNamespace(gpu=torch.arange(4).float() + 4)
@@ -1502,23 +1594,22 @@ def _graph_sampler(monkeypatch, calls: list[str]) -> tuple[RwkvSampler, Any]:
         top_k=SimpleNamespace(gpu=torch.arange(4, dtype=torch.int32) + 16),
         top_p=SimpleNamespace(gpu=torch.arange(4).float() + 20),
     )
-    sampler.req_states = SimpleNamespace(
-        prefill_len=SimpleNamespace(gpu=torch.tensor([2, 8, 4, 1]))
-    )
     return sampler, graph
 
 
 def _graph_input_batch(num_computed_prefill_tokens: list[int]) -> Any:
+    scheduled = np.array([1, 2, 1, 1], dtype=np.int32)
+    computed = np.array(num_computed_prefill_tokens, dtype=np.int32)
     return SimpleNamespace(
         req_ids=["a", "b", "c", "d"],
         num_reqs=4,
         idx_mapping_np=np.array([2, 1, 3, 0]),
         idx_mapping=torch.tensor([2, 1, 3, 0]),
-        num_computed_prefill_tokens_np=np.array(num_computed_prefill_tokens),
-        num_scheduled_tokens=np.array([1, 2, 1, 1]),
+        num_computed_prefill_tokens_np=computed,
+        num_scheduled_tokens=scheduled,
         prefill_len_np=np.array([2, 8, 4, 1]),
-        seq_lens=torch.tensor([2, 4, 4, 1]),
-        cu_num_logits=torch.tensor([0, 1, 2, 3, 4]),
+        seq_lens=torch.from_numpy(computed + scheduled),
+        cu_num_logits=torch.arange(5, dtype=torch.int32),
     )
 
 
@@ -1532,6 +1623,8 @@ def test_rapid_sampler_graph_compacts_completed_prefills(monkeypatch) -> None:
 
     assert output is not None
     assert torch.equal(output.sampled_token_ids[:, 0], torch.tensor([10, 0, 11, 12]))
+    assert output.num_sampled.tolist() == [1, 0, 1, 1]
+    assert not output.num_rejected.any()
     assert calls == ["logits", "sample"]
     assert graph.num_active.item() == 3
     assert torch.equal(graph.hidden_states[:3], hidden_states[[0, 2, 3]])
@@ -1579,6 +1672,7 @@ def test_rapid_sampler_graph_masks_grammar_between_logits_and_sampling(
     )
 
     assert output is not None
+    assert output.num_sampled.tolist() == np.diff(cu_num_logits).tolist()
     assert calls == [
         "logits",
         ("grammar", graph.logits, cu_num_logits, bitmask),
@@ -1618,31 +1712,27 @@ def test_rapid_sampler_rejects_loaded_custom_processors() -> None:
 
 @pytest.mark.parametrize("mixed_prefill", [False, True])
 def test_rapid_sampler_forwards_controls_and_preserves_raw_logits(
+    monkeypatch,
     mixed_prefill,
 ) -> None:
-    sampler = object.__new__(RwkvSampler)
+    from irwkv.v1.outputs import LogprobsTensors
+    from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    sampler = _cpu_rapid_sampler(monkeypatch, [2 if mixed_prefill else 1, 1])
     sampler.logprobs_mode = "raw_logprobs"
-    slots = np.array([1, 0])
-    for name, dtype in (("_active_rows", np.int64), ("_active_slots", np.int32)):
-        buffer = np.empty(2, dtype=dtype)
-        setattr(
-            sampler,
-            name,
-            SimpleNamespace(
-                np=buffer,
-                copy_to_uva=lambda size, buf=buffer: torch.from_numpy(buf[:size]),
-            ),
-        )
+    sampler._needs_logprobs.fill(True)
+    sampler.logprob_token_ids_state = SimpleNamespace(max_num_token_ids=lambda slots: 0)
     values = SimpleNamespace(gpu=torch.ones(2))
     sampler._presence_penalty = sampler._frequency_penalty = values
     sampler._penalty_decay = values
     sampler.sampling_states = SimpleNamespace(
+        max_num_logprobs=lambda slots: 0,
         temperature=values,
         top_k=values,
         top_p=values,
         min_p=SimpleNamespace(gpu=torch.tensor([0.0, 1.0])),
     )
-    sampler.needs_logits_processing = np.full(2, mixed_prefill, dtype=bool)
+    sampler.needs_logits_processing[1] = mixed_prefill
     sampler._logit_bias_state = SimpleNamespace(
         apply=lambda logits, ctx: logits.add_(torch.tensor([0.0, 0.125, 0.0, 0.0]))
     )
@@ -1650,40 +1740,53 @@ def test_rapid_sampler_forwards_controls_and_preserves_raw_logits(
     sampler.thinking_budget_state = SimpleNamespace(apply=lambda logits, ctx: None)
     sampler._rapid_penalties = torch.zeros(2, 4)
     sampler._rapid_sampling_states = torch.zeros(2, 2)
-    sampler._input_batch = SimpleNamespace(
-        num_reqs=2,
-        num_computed_prefill_tokens_np=np.zeros(2),
-        num_scheduled_tokens=np.ones(2),
-        prefill_len_np=np.array([1, 2 if mixed_prefill else 1]),
-    )
+    batch = InputBatch.make_dummy(2, 2, InputBuffers(2, 2, torch.device("cpu")))
+    batch.idx_mapping_np[:] = [1, 0]
+    batch.idx_mapping.copy_(torch.from_numpy(batch.idx_mapping_np))
+    batch.prefill_len_np[:] = sampler.req_states.prefill_len.gpu[
+        batch.idx_mapping
+    ].numpy()
     logits = torch.tensor([[1.0, -0.25, 0.5, -torch.inf], [2.0, 4.0, 1.0, -torch.inf]])
     raw = logits.clone()
 
-    def sample(active_logits, *args, **kwargs):
+    def sample(active_logits, penalties, states, active_slots, **kwargs):
+        assert active_slots.tolist() == ([1] if mixed_prefill else [1, 0])
         if mixed_prefill:
             expected = torch.tensor([[1.0, -0.125, 0.5, -torch.inf]])
-            torch.testing.assert_close(active_logits, expected)
+            torch.testing.assert_close(active_logits, expected, rtol=0, atol=0)
         else:
-            assert active_logits is logits
+            assert active_logits is sampler.sample.call_args.args[0]
         assert kwargs["min_p"].tolist() == ([1.0] if mixed_prefill else [1.0, 0.0])
         assert kwargs["return_processed_logprobs"] is False
         return torch.ones(len(active_logits), dtype=torch.int32)
 
-    sampler._sample = sample
-    sampled, returned = sampler.sample(
-        logits,
-        torch.from_numpy(slots),
-        torch.from_numpy(slots),
-        slots,
-        torch.zeros(2, dtype=torch.int64),
-        torch.zeros(2, dtype=torch.int64),
-        torch.zeros(2, dtype=torch.int64),
-        np.ones(2),
-        return_logprobs=True,
+    def scores(returned, num_logprobs, sampled, **kwargs):
+        assert returned is sampler.sample.call_args.args[0]
+        assert returned.data_ptr() == logits.data_ptr()
+        assert num_logprobs == 0
+        assert not kwargs["already_normalized"]
+        ids = sampled[:, None]
+        ranks = (returned >= returned.gather(1, ids)).sum(1)
+        return LogprobsTensors(ids, returned.log_softmax(-1).gather(1, ids), ranks)
+
+    monkeypatch.setattr(
+        "irwkv.v1.worker.gpu.model_states.rwkv.compute_topk_scores", scores
     )
-    assert torch.equal(sampled, torch.tensor([1, 0 if mixed_prefill else 1]))
-    torch.testing.assert_close(logits, raw)
-    assert returned is logits
+    sampler._sample = sample
+    sampler.sample = MagicMock(wraps=sampler.sample)
+    output = sampler(logits, batch)
+    expected = [1, 0 if mixed_prefill else 1]
+    assert output.sampled_token_ids[:, 0].tolist() == expected
+    assert output.num_sampled.tolist() == expected
+    assert not output.num_rejected.any()
+    torch.testing.assert_close(logits, raw, rtol=0, atol=0)
+    assert output.logprobs_tensors is not None
+    expected_scores = raw.log_softmax(-1)[:, 1]
+    if mixed_prefill:
+        expected_scores[1] = -torch.inf
+    torch.testing.assert_close(
+        output.logprobs_tensors.logprobs[:, 0], expected_scores, rtol=0, atol=0
+    )
 
 
 def _cuda_rapid_sampler(logprobs_mode, params, prefill_lens, model=None):
@@ -2862,6 +2965,20 @@ def test_rwkv7s_expert_weight_only_rejects_fp8_activation_fallback(monkeypatch):
         experts(hidden, ids, weights)
 
 
+def _require_rwkv7s_moe(precision, expert_weight_only):
+    major, minor = torch.cuda.get_device_capability()
+    if precision != "bf16" and (major, minor) not in ((12, 0), (12, 1)):
+        pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
+    if expert_weight_only:
+        from flashinfer.cutile import is_cuda_tile_available
+        from flashinfer.fused_moe import CuTileBf16Config
+
+        if precision == "bf16" and not CuTileBf16Config.supported(10 * major + minor):
+            pytest.skip("FlashInfer BF16 cuTile MoE is unsupported on this device")
+        if not is_cuda_tile_available():
+            pytest.skip("FlashInfer weight-only MoE requires the cuTile compiler")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize(
     ("precision", "num_tokens", "expert_weight_only"),
@@ -2870,7 +2987,7 @@ def test_rwkv7s_expert_weight_only_rejects_fp8_activation_fallback(monkeypatch):
         for precision in ("bf16", "fp8", "nvfp4")
         for num_tokens in (8, 49, 257, 2049)
     ]
-    + [("nvfp4", 65, True)],
+    + [("bf16", 65, True), ("nvfp4", 65, True)],
 )
 @torch.inference_mode()
 def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(
@@ -2885,18 +3002,10 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(
     )
     from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
 
-    if precision != "bf16" and torch.cuda.get_device_capability() not in (
-        (12, 0),
-        (12, 1),
-    ):
-        pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
-
+    _require_rwkv7s_moe(precision, expert_weight_only)
     if expert_weight_only:
-        from flashinfer.cutile import is_cuda_tile_available
-
-        if not is_cuda_tile_available():
-            pytest.skip("FlashInfer W4A16 requires the cuTile compiler")
         config = Rwkv7sConfig(hidden_size=256, moe_intermediate_size=192, num_experts=8)
+        config.expert_weight_only = precision == "bf16"
     else:
         config = Rwkv7sConfig(
             hidden_size=128, moe_intermediate_size=128, num_experts=60
@@ -2945,8 +3054,9 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(
     with torch.cuda.stream(stream):
         experts(hidden, routes, weights)
         if expert_weight_only:
-            # Switch backends on the same stream with the same packed weights.
-            experts.expert_weight_only = True
+            if precision == "nvfp4":
+                # Switch backends on the same stream with the same packed weights.
+                experts.expert_weight_only = True
             prefix = experts(hidden[:17], routes[:17], weights[:17]).clone()
             output = experts(hidden, routes, weights)
             torch.testing.assert_close(output[:17], prefix, rtol=0, atol=0)
@@ -2970,6 +3080,7 @@ def test_rwkv7s_fused_moe_matches_experts_in_cuda_graph(
     [
         ("rwkv7", "fp8", False, 8),
         ("rwkv7s", None, False, 0),
+        ("rwkv7s", None, True, 0),
         ("rwkv7s", "fp8", False, 32),
         ("rwkv7s", "nvfp4_mixed", False, 32),
         ("rwkv7s", "fp8", True, 8),
@@ -2994,17 +3105,8 @@ def test_rwkv_graph_and_checkpoint_reload(
     from irwkv.model_executor.models.rwkv7s import Rwkv7sForCausalLM
     from irwkv.utils.torch_utils import set_default_torch_dtype
 
-    if (
-        architecture == "rwkv7s"
-        and quantization is not None
-        and torch.cuda.get_device_capability() not in ((12, 0), (12, 1))
-    ):
-        pytest.skip("Tests the quantized FlashInfer MoE kernels on SM120/SM121")
-    if expert_weight_only:
-        from flashinfer.cutile import is_cuda_tile_available
-
-        if not is_cuda_tile_available():
-            pytest.skip("FlashInfer W8A16 requires the cuTile compiler")
+    if architecture == "rwkv7s":
+        _require_rwkv7s_moe(quantization or "bf16", expert_weight_only)
     monkeypatch.setenv("IRWKV_RELOAD_MODE", reload_mode)
     device = torch.device("cuda")
     model_cls = RwkvForCausalLM if architecture == "rwkv7" else Rwkv7sForCausalLM
@@ -3021,7 +3123,7 @@ def test_rwkv_graph_and_checkpoint_reload(
     if expert_weight_only and not merged_lora:
         lora = {**_LORA, "target_modules": ["r_proj"], "use_nora": False}
 
-    def make_model(quantization):
+    def make_model(quantization, *, weight_only=expert_weight_only):
         config = _tiny_model_irwkv_config(lora)
         config.model_config.quantization = quantization
         config.model_config.max_model_len = 128
@@ -3031,8 +3133,7 @@ def test_rwkv_graph_and_checkpoint_reload(
         hf = config.model_config.hf_config
         hf.architecture_version = architecture
         if architecture == "rwkv7s":
-            if expert_weight_only and quantization:
-                hf.expert_weight_only = True
+            hf.expert_weight_only = weight_only
             hf.num_experts = 4
             hf.num_experts_per_tok = 2
             hf.num_hidden_layers = 4
@@ -3057,7 +3158,7 @@ def test_rwkv_graph_and_checkpoint_reload(
         )
         return model
 
-    reference = make_model(None)
+    reference = make_model(None, weight_only=False)
     model = make_model(quantization)
     generator = torch.Generator(device=device).manual_seed(42)
     weights = {}
@@ -3150,9 +3251,9 @@ def test_rwkv_graph_and_checkpoint_reload(
         "nvfp4_mixed": ["fp8", "nvfp4", "nvfp4", "fp8"],
     }
     if architecture == "rwkv7s":
-        assert [layer.mlp.experts.precision for layer in model.model.layers] == (
-            expected_precisions[quantization]
-        )
+        experts = [layer.mlp.experts for layer in model.model.layers]
+        assert [e.precision for e in experts] == expected_precisions[quantization]
+        assert [e.expert_weight_only for e in experts] == [expert_weight_only] * 4
 
     runtime = tensors(model)
     pointers = {name: tensor.data_ptr() for name, tensor in runtime.items()}
