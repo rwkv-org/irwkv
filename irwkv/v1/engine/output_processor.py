@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from irwkv.outputs import (
@@ -169,6 +170,7 @@ class RequestState:
         self.stats = RequestStateStats(arrival_time=arrival_time) if log_stats else None
 
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
+        self.routed_experts_chunks: list[np.ndarray] = []
 
         # Stream Interval
         self.stream_interval = stream_interval
@@ -403,11 +405,17 @@ class RequestState:
             if delta:
                 self.sampling_mask_chunks.clear()
 
+        routed_experts = None
+        if finished and self.routed_experts_chunks:
+            routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
+            self.routed_experts_chunks.clear()
+
         return CompletionOutput(
             index=self.request_index,
             text=text,
             token_ids=token_ids,
             sampling_mask=sampling_mask,
+            routed_experts=routed_experts,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
             finish_reason=str(finish_reason) if finished else None,
@@ -678,6 +686,11 @@ class OutputProcessor:
                 req_state.sampling_mask_chunks.append(
                     engine_core_output.new_sampling_mask
                 )
+            if engine_core_output.routed_experts is not None:
+                # A view would retain the entire batch until this request finishes.
+                req_state.routed_experts_chunks.append(
+                    engine_core_output.routed_experts.copy()
+                )
 
             # 3) Compute sample and prompt logprobs for request,
             # if required.
@@ -746,6 +759,8 @@ class OutputProcessor:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept
             )
+        if output.routed_experts is not None:
+            output.routed_experts = output.routed_experts[:-num_dropped]
 
     def _finish_request(self, req_state: RequestState) -> None:
         req_id = req_state.request_id

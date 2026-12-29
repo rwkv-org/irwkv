@@ -77,6 +77,30 @@ RWKV's decayed penalties. Set `draft_sample_method="probabilistic"` to sample
 proposals from the draft distribution. Asynchronous scheduling and FULL CUDA
 Graphs remain enabled with the default CUDA configuration.
 
+### Returning routed experts
+
+Start the Python server with `--enable-scale-out --enable-return-routed-experts`
+or pass `enable_return_routed_experts=True` to `LLM`. Each final
+`CompletionOutput.routed_experts` contains a NumPy array of the expert IDs
+passed to the routed MoE, in token, layer and router top-k order.
+For a prompt of length P, a completion of length G and a prompt offset S,
+the shape is `[P - S + G - 1, num_hidden_layers, num_experts_per_tok]`.
+The final sampled token has no forward pass. Set S to the number of prompt
+positions already recorded in a previous turn. It defaults to zero.
+
+For example, POST this JSON to `/inference/v1/generate` to skip two prompt rows.
+
+```json
+{"token_ids":[3,11,3,17],"sampling_params":{"max_tokens":8,"routed_experts_prompt_start":2}}
+```
+
+The final choice carries `routed_experts` with `data` (base64-encoded C-order
+bytes), `shape` and `dtype` (`uint8` through ID 255, otherwise `int16`).
+With output streaming the field appears on the final chunk for each choice.
+Capture supports asynchronous scheduling and CUDA Graphs. It requires PP=1,
+complete input prompts and no microbatching. It bypasses prefix cache reads
+because the cached recurrent state carries no expert IDs.
+
 ## Kernel preparation
 
 FlashRWKV2 selects kernels directly from the offline configurations shipped with the provider. `irwkv` warms up the model and head/sampling operations before CUDA Graph capture and passes active token and sequence counts to the recurrent operators so padding leaves request state intact.

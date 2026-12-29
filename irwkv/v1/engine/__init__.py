@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import msgspec
+import numpy as np
 import torch
 
 from irwkv.config.kv_events import KVEventsConfig
@@ -216,6 +217,7 @@ class EngineCoreOutput(
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
     prompt_token_id_logprobs: torch.Tensor | None = None
     error: RequestError | None = None
+    routed_experts: np.ndarray | None = None
 
     @property
     def finished(self) -> bool:

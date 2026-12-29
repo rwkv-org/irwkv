@@ -3178,10 +3178,17 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
         device_map="cuda",
     ).eval()
     expected = []
+    expected_routes = []
+    routes: list[torch.Tensor] = []
+    for layer in reference.model.layers:
+        layer.mlp.experts.register_forward_pre_hook(
+            lambda module, args: routes.append(args[1].clone())
+        )
     with torch.inference_mode():
         for prompt in prompts:
             tokens = torch.tensor([prompt], device="cuda")
             for _ in range(4):
+                routes.clear()
                 new = (
                     reference(tokens, use_cache=False)
                     .logits[:, -1]
@@ -3189,6 +3196,7 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
                 )
                 tokens = torch.cat((tokens, new), dim=-1)
             expected.append(tokens[0, -4:].tolist())
+            expected_routes.append(torch.stack(routes, dim=1).cpu().numpy())
     del reference
 
     for enforce_eager in (True, False):
@@ -3204,6 +3212,8 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
             gpu_memory_utilization=0.25,
             enforce_eager=enforce_eager,
             enable_prefix_caching=True,
+            enable_return_routed_experts=True,
+            async_scheduling=True,
             mamba_ssm_cache_dtype="float32",
             compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16]},
         ) as runner:
@@ -3215,6 +3225,8 @@ def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
                 use_tqdm=False,
             )
             assert [list(result.outputs[0].token_ids) for result in results] == expected
+            for result, ids in zip(results, expected_routes, strict=True):
+                np.testing.assert_array_equal(result.outputs[0].routed_experts, ids)
 
 
 @pytest.fixture

@@ -292,6 +292,12 @@ class GPUModelRunner:
                     model_config=self.irwkv_config.model_config,
                 )
 
+            self.routed_experts: torch.Tensor | None = None
+            if self.model_config.enable_return_routed_experts:
+                self.routed_experts = self.model.init_routed_experts_capture(
+                    self.max_num_tokens, self.device
+                )
+
             if self.irwkv_config.speculative_config is not None:
                 self.speculator = EagleSpeculator(
                     self.irwkv_config, self.device, self.model
@@ -1834,6 +1840,8 @@ class GPUModelRunner:
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            routed_experts=self.routed_experts,
+            input_batch=input_batch,
         )
 
         # Postprocess results and update request states.

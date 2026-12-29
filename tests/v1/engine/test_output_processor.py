@@ -64,6 +64,39 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     assert len(output.logprobs) == 0
 
 
+def test_routed_experts_survive_delta_coalescing_and_stop_string(dummy_test_vectors):
+    tokenizer = dummy_test_vectors.tokenizer
+    processor = OutputProcessor(tokenizer, log_stats=False)
+    request = EngineCoreRequest(
+        request_id="req",
+        external_req_id="req",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(output_kind=RequestOutputKind.DELTA, stop=["!"]),
+    )
+    processor.add_request(request, None)
+    ids = np.arange(4 * 4, dtype=np.uint8).reshape(4, 2, 2)
+    first = processor.process_outputs(
+        [EngineCoreOutput("req", tokenizer.encode("a"), routed_experts=ids[:2])]
+    ).request_outputs[0]
+    assert first.outputs[0].routed_experts is None
+    final = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                "req",
+                tokenizer.encode("!") + tokenizer.encode("b"),
+                routed_experts=ids[2:],
+            )
+        ]
+    ).request_outputs[0]
+    first.add(final, aggregate=True)
+    assert first.finished
+    np.testing.assert_array_equal(first.outputs[0].routed_experts, ids[:3])
+
+
 def test_completion_output_preserves_each_sampling_mask_position() -> None:
     state = RequestState.__new__(RequestState)
     state.detokenizer = MagicMock()
@@ -80,6 +113,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
         ),
         SamplingMaskLists(token_ids=np.array([30, 31, 32])),
     ]
+    state.routed_experts_chunks = []
 
     output = state._new_completion_output([1, 2, 3], FinishReason.LENGTH, None)
 
@@ -1287,6 +1321,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.output_kind = output_kind
     state.request_index = 0
     state.sampling_mask_chunks = []
+    state.routed_experts_chunks = []
 
     supports = [[10, 11], [20], [30, 31]]
     masks = []

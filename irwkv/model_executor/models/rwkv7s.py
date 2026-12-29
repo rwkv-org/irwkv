@@ -159,6 +159,7 @@ class Rwkv7sTopkRouter(nn.Module):
 class Rwkv7sExperts(nn.Module):
     up_proj: nn.Parameter
     down_proj: nn.Parameter
+    routed_experts: torch.Tensor | None = None
 
     def __init__(self, config: Any, *, precision: str = "bf16") -> None:
         super().__init__()
@@ -215,6 +216,8 @@ class Rwkv7sExperts(nn.Module):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if self.routed_experts is not None:
+            self.routed_experts[: topk_ids.shape[0]].copy_(topk_ids)
         return fused_moe(
             hidden_states,
             self.up_proj,
@@ -482,6 +485,23 @@ class Rwkv7sModel(RwkvModel):
 class Rwkv7sForCausalLM(RwkvForCausalLM, SupportsEagle3):
     model_cls = Rwkv7sModel
     requires_raw_input_tokens = True
+
+    def init_routed_experts_capture(
+        self, max_num_tokens: int, device: torch.device
+    ) -> torch.Tensor:
+        # Bind stable layer views before CUDA graph capture.
+        buffer = torch.empty(
+            (
+                max_num_tokens,
+                self.config.num_hidden_layers,
+                self.config.num_experts_per_tok,
+            ),
+            dtype=torch.uint8 if self.config.num_experts <= 256 else torch.int16,
+            device=device,
+        )
+        for idx, layer in enumerate(self.model.layers):
+            layer.mlp.experts.routed_experts = buffer[:, idx]
+        return buffer
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         if any(not 0 <= idx < self.config.num_hidden_layers for idx in layers):

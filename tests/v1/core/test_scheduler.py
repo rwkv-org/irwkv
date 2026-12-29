@@ -34,12 +34,18 @@ from irwkv.v1.outputs import (
     ECConnectorOutput,
     KVConnectorOutput,
     ModelRunnerOutput,
+    RoutedExpertsLists,
     SamplingMaskLists,
 )
 from irwkv.v1.request import Request, RequestStatus
 from irwkv.v1.structured_output import StructuredOutputGrammar
 
-from .utils import EOS_TOKEN_ID, create_requests, create_scheduler
+from .utils import (
+    EOS_TOKEN_ID,
+    create_model_runner_output,
+    create_requests,
+    create_scheduler,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -502,6 +508,47 @@ def test_long_prefill_threshold_floored_by_fair_share():
     # 100 is below the fair share (1024 // 2 = 512), so the floor binds.
     assert output.num_scheduled_tokens[long_req.request_id] == 512
     assert output.num_scheduled_tokens[short_req.request_id] == 10
+
+
+def test_routed_experts_follow_async_prefill_chunks_and_batch_order():
+    scheduler = create_scheduler(
+        async_scheduling=True, max_num_batched_tokens=16, max_model_len=32
+    )
+    (long,) = create_requests(num_requests=1, num_tokens=18)
+    long.sampling_params.routed_experts_prompt_start = 14
+    (short,) = create_requests(num_requests=1, num_tokens=3, req_ids=["short"])
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    first = scheduler.schedule()
+    second = scheduler.schedule()
+    ids = np.arange(21 * 4, dtype=np.uint8).reshape(21, 2, 2)
+    chunk = create_model_runner_output([long])
+    chunk.sampled_token_ids = [[]]
+    chunk.routed_experts = RoutedExpertsLists(
+        ids[:16], np.array([0, 16]), np.array([0])
+    )
+    scheduler.update_from_output(first, chunk)
+
+    batch = create_model_runner_output([short, long])
+    batch.routed_experts = RoutedExpertsLists(
+        np.concatenate((ids[18:], ids[16:18])),
+        np.array([0, 3, 5, 5]),
+        np.array([0, 16]),
+    )
+    outputs = scheduler.update_from_output(second, batch)[0].outputs
+    routes = {out.request_id: out.routed_experts for out in outputs}
+    np.testing.assert_array_equal(routes[long.request_id], ids[14:18])
+    np.testing.assert_array_equal(routes[short.request_id], ids[18:])
+
+
+def test_routed_experts_skip_recomputed_history_and_rejected_drafts():
+    (req,) = create_requests(num_requests=1, num_tokens=3)
+    req.append_output_token_ids([11, 12, 13])
+    ids = np.arange(7 * 4, dtype=np.int16).reshape(7, 2, 2) + 256
+    batch = RoutedExpertsLists(ids, np.array([0, 7]), np.array([0]))
+    np.testing.assert_array_equal(
+        req.take_routed_experts(batch, 0, num_new_tokens=2, num_drafts=3), ids[3:5]
+    )
 
 
 def test_update_from_output_routes_sampling_masks_by_request():

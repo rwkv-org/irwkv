@@ -10,7 +10,9 @@ from irwkv.v1.outputs import (
     AsyncModelRunnerOutput,
     LogprobsTensors,
     ModelRunnerOutput,
+    RoutedExpertsLists,
 )
+from irwkv.v1.worker.gpu.input_batch import InputBatch
 from irwkv.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from irwkv.v1.worker.utils import raise_if_nan_logits
 
@@ -23,6 +25,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_sampled_tokens: torch.Tensor,
         main_stream: torch.cuda.Stream,
         copy_stream: torch.cuda.Stream,
+        routed_experts: torch.Tensor | None,
+        input_batch: InputBatch,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -33,9 +37,19 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
         self.copy_event = torch.cuda.Event(blocking=True)
 
+        if routed_experts is not None:
+            # The next graph replay can overwrite the buffer during D2H.
+            self.routed_experts = routed_experts[: input_batch.num_tokens].clone()
+
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
 
+            if routed_experts is not None:
+                model_runner_output.routed_experts = RoutedExpertsLists(
+                    async_copy_to_np(self.routed_experts),
+                    input_batch.query_start_loc_np,
+                    input_batch.num_computed_prefill_tokens_np,
+                )
             self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
             self.logprobs_tensors: LogprobsTensors | None = None
             if sampler_output.logprobs_tensors is not None:

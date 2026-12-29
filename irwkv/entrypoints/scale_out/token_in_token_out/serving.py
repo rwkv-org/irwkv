@@ -69,6 +69,7 @@ from .protocol import (
     GenerateTokensResponse,
     GenerateTokensStreamChoice,
     GenerateTokensStreamResponse,
+    RoutedExperts,
 )
 
 logger = init_logger(__name__)
@@ -444,6 +445,7 @@ class ServingTokens(GenerateBaseServing):
                 finish_reason=output.finish_reason if output.finish_reason else "stop",
                 token_ids=as_list(output.token_ids),
                 sampling_mask=sampling_mask,
+                routed_experts=RoutedExperts.from_numpy(output.routed_experts),
             )
             if text_mode:
                 text_choices.append(
@@ -605,6 +607,7 @@ class ServingTokens(GenerateBaseServing):
                         finish_reason=finish_reason,
                         token_ids=as_list(delta_token_ids),
                         sampling_mask=sampling_mask,
+                        routed_experts=RoutedExperts.from_numpy(output.routed_experts),
                     )
                     chunk: GenerateTokensStreamResponse | GenerateTextStreamResponse
                     if text_mode:

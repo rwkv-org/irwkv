@@ -150,6 +150,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
             dictionary or an AttentionConfig instance. If a dictionary, it will
             be converted to an AttentionConfig. Allows specifying the attention
             backend and other attention-related settings.
+        enable_return_routed_experts: Return RWKV-7S expert IDs on the final output.
         return_sampling_mask: Return each sampled token's post-processing
             support set. Requires Model Runner V2 and processed log probabilities.
         **kwargs: Arguments for [`EngineArgs`][irwkv.EngineArgs].
@@ -185,6 +186,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
         offload_prefetch_step: int = 1,
         offload_params: set[str] | None = None,
         enforce_eager: bool = False,
+        enable_return_routed_experts: bool = False,
         return_sampling_mask: bool = False,
         disable_custom_all_reduce: bool = False,
         hf_token: bool | str | None = None,
@@ -296,6 +298,7 @@ class LLM(BeamSearchOfflineMixin, RLOfflineMixin, OfflineInferenceMixin):
             offload_prefetch_step=offload_prefetch_step,
             offload_params=offload_params or set(),
             enforce_eager=enforce_eager,
+            enable_return_routed_experts=enable_return_routed_experts,
             return_sampling_mask=return_sampling_mask,
             disable_custom_all_reduce=disable_custom_all_reduce,
             hf_token=hf_token,

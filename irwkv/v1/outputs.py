@@ -55,6 +55,14 @@ class LogprobsLists(NamedTuple):
         )
 
 
+class RoutedExpertsLists(NamedTuple):
+    """Unpadded [tokens, layers, top_k] routes and their forward-pass layout."""
+
+    expert_ids: np.ndarray
+    query_start_loc: np.ndarray
+    num_computed_prefill_tokens: np.ndarray
+
+
 class SamplingMaskLists(NamedTuple):
     """CSR sampling masks; a request slice may contain multiple positions."""
 
@@ -297,6 +305,7 @@ class ModelRunnerOutput:
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
+    routed_experts: RoutedExpertsLists | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

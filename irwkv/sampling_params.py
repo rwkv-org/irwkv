@@ -432,6 +432,8 @@ class SamplingParams(
     penalty_decay: float = 1.0
     """Decay applied to model-specific additive token penalties after each
     sampled token. One disables decay."""
+    routed_experts_prompt_start: StrictInt = 0
+    """Skip this many prompt rows when returning routed expert IDs."""
 
     @staticmethod
     def from_optional(
@@ -472,6 +474,7 @@ class SamplingParams(
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
         penalty_decay: float | None = 1.0,
+        routed_experts_prompt_start: int = 0,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -539,6 +542,7 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             trace_decode_token_ids=trace_decode_token_ids,
+            routed_experts_prompt_start=routed_experts_prompt_start,
         )
 
     def __post_init__(self) -> None:

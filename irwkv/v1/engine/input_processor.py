@@ -334,6 +334,21 @@ class InputProcessor:
         prompt_len = length_from_prompt_token_ids_or_embeds(
             prompt_token_ids, prompt_embeds
         )
+        start = sampling_params.routed_experts_prompt_start
+        if type(start) is not int or not 0 <= start <= prompt_len:
+            raise IRWKVValidationError(
+                "routed_experts_prompt_start must be an integer between "
+                f"0 and {prompt_len}.",
+                parameter="routed_experts_prompt_start",
+                value=start,
+            )
+        if self.model_config.enable_return_routed_experts:
+            if resumable:
+                raise IRWKVValidationError(
+                    "Returning routed experts does not support streaming input."
+                )
+            # A cached recurrent state does not contain the prefix's routes.
+            sampling_params.skip_reading_prefix_cache = True
         rows = sampling_params.prompt_logprob_token_ids
         if rows is not None:
             start = sampling_params.prompt_logprob_start or 0

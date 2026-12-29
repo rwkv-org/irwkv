@@ -61,6 +61,8 @@ class CompletionOutput:
             position if the logprobs are requested.
         sampling_mask: The post-processing token support set for each generated
             token, if requested.
+        routed_experts: Expert IDs in [tokens, layers, top_k] order on the
+            final output. The last sampled token has no route.
         finish_reason: The reason why the sequence is finished.
         stop_reason: The stop string or token id that caused the completion
             to stop, None if the completion finished for some other reason
@@ -76,6 +78,7 @@ class CompletionOutput:
     finish_reason: str | None = None
     stop_reason: int | str | None = None
     sampling_mask: SamplingMask | None = None
+    routed_experts: np.ndarray | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -186,6 +189,8 @@ class RequestOutput:
                             completion.sampling_mask.token_ids.extend(
                                 next_completion.sampling_mask.token_ids
                             )
+                        if next_completion.routed_experts is not None:
+                            completion.routed_experts = next_completion.routed_experts
                         completion.cumulative_logprob = (
                             next_completion.cumulative_logprob
                         )
