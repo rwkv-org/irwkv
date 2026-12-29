@@ -7,7 +7,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11--3.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13.0-EE4C2C?logo=pytorch&logoColor=white)](requirements/rwkv.txt)
-[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a11-00A8E8)](requirements/rwkv.txt)
+[![FlashRWKV2](https://img.shields.io/badge/FlashRWKV2-0.2.0a12-00A8E8)](requirements/rwkv.txt)
 [![CUDA](https://img.shields.io/badge/Backend-CUDA-76B900)](docs/models/rwkv.md)
 
 English | [简体中文](README_CN.md)
@@ -73,7 +73,7 @@ flowchart LR
 
 ### Install from Source
 
-Create a dedicated project `.venv` and install the pinned build and RWKV runtime dependencies (`torch==2.13.0`, `FlashRWKV2==0.2.0a11`, and pinned `transformers-rwkv` / `tokenizers-rwkv` commits):
+Create a dedicated project `.venv` and install the pinned build and RWKV runtime dependencies (`torch==2.13.0` and Git revisions for `FlashRWKV2` (version `0.2.0a12`), `transformers-rwkv` and `tokenizers-rwkv`):
 
 ```bash
 git clone https://github.com/rwkv-org/irwkv.git

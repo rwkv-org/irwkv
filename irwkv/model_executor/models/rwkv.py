@@ -50,7 +50,7 @@ from .utils import (
     maybe_prefix,
 )
 
-_FLASHRWKV2_VERSION = "0.2.0a11"
+_FLASHRWKV2_VERSION = "0.2.0a12"
 
 
 class _FlashRWKVStateHandle(Protocol):
@@ -85,6 +85,7 @@ _FLASHRWKV2_APIS = (
     "prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_fp16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_metadata",
+    "pretrain_cmix_shared_experts_bf16",
     "setup_sampling_states",
 )
 

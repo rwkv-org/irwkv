@@ -135,7 +135,7 @@ class _FakeStateHandle:
 
 def _fake_flashrwkv2() -> ModuleType:
     module: Any = ModuleType("flashrwkv2")
-    module.__version__ = "0.2.0a11"
+    module.__version__ = "0.2.0a12"
 
     module.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor = _FakeStateHandle
     module.prepare_tmix_wkv7_recurrent_fp16_state_from_tensor = _FakeStateHandle
@@ -151,6 +151,7 @@ def _fake_flashrwkv2() -> ModuleType:
         "infer_tmix_wkv7_recurrent_fp16_forward_varlen",
         "infer_tmix_wkv7_recurrent_fp32io16_forward_varlen",
         "infer_tmix_wkv_prepare_forward_varlen",
+        "pretrain_cmix_shared_experts_bf16",
         "setup_sampling_states",
     ):
         setattr(module, name, lambda *args, **kwargs: None)
