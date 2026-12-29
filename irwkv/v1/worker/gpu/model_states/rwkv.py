@@ -29,7 +29,7 @@ from irwkv.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 from irwkv.v1.worker.gpu.sample.logprob import compute_topk_scores
 from irwkv.v1.worker.gpu.sample.output import SamplerOutput
 from irwkv.v1.worker.gpu.sample.penalties import use_penalty
-from irwkv.v1.worker.gpu.sample.sampler import Sampler
+from irwkv.v1.worker.gpu.sample.sampler import RawGrammarLogits, Sampler
 from irwkv.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculativeCudaGraph,
 )
@@ -146,7 +146,6 @@ class RwkvSampler(Sampler):
         self._new_requests: list[
             tuple[int, tuple[torch.Tensor, torch.Tensor] | None]
         ] = []
-        self._needs_logprobs = np.zeros(max_num_reqs, dtype=bool)
         self._canonical_sampling = np.zeros(max_num_reqs, dtype=bool)
         self._graph_cu_num_logits = UvaBackedTensor(max_num_reqs + 1, dtype=torch.int32)
         self._sampling_graphs: dict[int, _RwkvSamplingGraph] = {}
@@ -349,7 +348,7 @@ class RwkvSampler(Sampler):
         logits: torch.Tensor,
         input_batch: InputBatch,
         *,
-        raw_grammar: tuple[np.ndarray, torch.Tensor] | None = None,
+        raw_grammar: RawGrammarLogits | None = None,
     ) -> SamplerOutput:
         if input_batch.expanded_idx_mapping.shape != input_batch.idx_mapping.shape:
             raise ValueError("RWKV Rapid-Sampling does not support expanded logits")
@@ -403,7 +402,7 @@ class RwkvSampler(Sampler):
                 else batch_rows
             )
             all_grammar = raw_grammar is not None and len(
-                raw_grammar[0]
+                raw_grammar.rows
             ) == np.count_nonzero(self._needs_logprobs[batch_slots_np])
             indices = input_batch.logits_indices[source]
             sampled_active, scores = self.sample(
@@ -447,18 +446,9 @@ class RwkvSampler(Sampler):
                 scored_tokens = sampled_active[score_rows]
                 scored_slots = scored_slots[score_rows]
             if raw_grammar is not None:
-                # Raw modes use one launch in batch order. Restore only masked
-                # rows after sampling, accounting for prefill and score compaction.
-                grammar_rows, raw = raw_grammar
-                if all_grammar:
-                    scores = raw
-                else:
-                    positions = np.searchsorted(
-                        batch_rows_np[needs_scores], grammar_rows
-                    )
-                    scores.index_copy_(
-                        0, async_tensor_h2d(positions, device=logits.device), raw
-                    )
+                scores = raw_grammar.restore(
+                    scores, score_rows=batch_rows_np[needs_scores]
+                )
             result = compute_topk_scores(
                 scores,
                 dims[0],
@@ -711,51 +701,15 @@ class RwkvModelState(DefaultModelState):
         input_batch: InputBatch,
         grammar_output: Any | None,
     ) -> SamplerOutput | None:
-        sampler = self._sampler
-        if sampler is None:
+        del model
+        if self._sampler is None:
             return None
-        output = sampler.sample_hidden_states(
+        return self._sampler.sample_hidden_states(
             hidden_states,
             input_batch,
             grammar_output,
             self.structured_outputs_worker,
         )
-        if (
-            output is not None
-            or grammar_output is None
-            or sampler.logprobs_mode == "processed_logprobs"
-            or not np.any(sampler._needs_logprobs[input_batch.idx_mapping_np])
-        ):
-            return output
-
-        # The runner masks logits in place. Save only structured requests
-        # that need raw scores, before the mask or any other processor.
-        grammar_ids = set(grammar_output.structured_output_request_ids)
-        rows = np.array(
-            [
-                i
-                for i, req_id in enumerate(input_batch.req_ids)
-                if req_id in grammar_ids
-                and sampler._needs_logprobs[input_batch.idx_mapping_np[i]]
-            ],
-            dtype=np.int64,
-        )
-        if not rows.size:
-            return None
-        logits = model.compute_logits(hidden_states)
-        raw = (
-            logits.clone()
-            if len(rows) == len(logits)
-            else logits.index_select(0, async_tensor_h2d(rows, device=logits.device))
-        )
-        assert self.structured_outputs_worker is not None
-        self.structured_outputs_worker.apply_grammar_bitmask(
-            logits,
-            input_batch,
-            grammar_output.structured_output_request_ids,
-            grammar_output.grammar_bitmask,
-        )
-        return sampler(logits, input_batch, raw_grammar=(rows, raw))
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)

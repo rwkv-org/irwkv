@@ -205,6 +205,38 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
     assert (cfg.model, cfg.model_weights, cfg.revision) == ("org/new-model", "", None)
 
 
+@pytest.fixture
+def grammar_runner(monkeypatch):
+    from irwkv.v1.worker.gpu.model_states.rwkv import RwkvModelState
+    from irwkv.v1.worker.gpu.sample import logprob
+
+    def ranks(out, logits, stride, sampled, *args, **kwargs):
+        out.copy_((logits >= logits.gather(1, sampled[:, None])).sum(1))
+
+    def mask(logits, batch, req_ids, bitmask):
+        for req_id, bits in zip(req_ids, bitmask, strict=True):
+            row = batch.cu_num_logits_np[batch.req_ids.index(req_id)]
+            allowed = int(bits[0]) >> torch.arange(logits.size(1)) & 1
+            logits[row, allowed == 0] = -torch.inf
+
+    monkeypatch.setattr("irwkv.utils.torch_utils.PIN_MEMORY", False)
+    monkeypatch.setattr(
+        logprob, "_ranks_kernel", {(1,): ranks, (2,): ranks, (3,): ranks}
+    )
+    monkeypatch.setattr(
+        logprob,
+        "compute_token_logprobs",
+        lambda logits, ids: logits.log_softmax(-1).gather(1, ids),
+    )
+    runner = object.__new__(GPUModelRunner)
+    runner.batch_sharder = None
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    runner.model_state = object.__new__(RwkvModelState)
+    runner.structured_outputs_worker = SimpleNamespace(apply_grammar_bitmask=mask)
+    runner.model_state.structured_outputs_worker = runner.structured_outputs_worker
+    return runner
+
+
 @pytest.mark.parametrize(
     ("mode", "structured_only"),
     [
@@ -215,14 +247,13 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
         (None, False),
     ],
 )
-def test_rwkv_grammar_preserves_raw_scores(monkeypatch, mode, structured_only):
+def test_rwkv_grammar_preserves_raw_scores(
+    monkeypatch, grammar_runner, mode, structured_only
+):
     from irwkv.v1.core.sched.output import GrammarOutput
-    from irwkv.v1.outputs import LogprobsTensors
     from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-    from irwkv.v1.worker.gpu.model_states.rwkv import RwkvModelState
     from tests.models.rwkv.test_rwkv import _cpu_rapid_sampler
 
-    monkeypatch.setattr("irwkv.utils.torch_utils.PIN_MEMORY", False)
     batch = InputBatch.make_dummy(3, 3, InputBuffers(3, 3, torch.device("cpu")))
     batch.idx_mapping_np[:] = [2, 0, 1]
     batch.idx_mapping.copy_(torch.from_numpy(batch.idx_mapping_np))
@@ -245,29 +276,8 @@ def test_rwkv_grammar_preserves_raw_scores(monkeypatch, mode, structured_only):
     sampler._rapid_penalties = sampler._rapid_sampling_states = None
     sampler._sample = lambda logits, *args, **kwargs: logits.argmax(-1)
 
-    def scores(logits, k, sampled, *, logits_mode, **kwargs):
-        ids = torch.cat((sampled[:, None], logits.topk(k).indices), dim=1)
-        values = logits if logits_mode else logits.log_softmax(-1)
-        ranks = (logits >= logits.gather(1, sampled[:, None])).sum(1)
-        return LogprobsTensors(ids, values.gather(1, ids), ranks)
-
-    monkeypatch.setattr(
-        "irwkv.v1.worker.gpu.model_states.rwkv.compute_topk_scores", scores
-    )
-
-    def mask(logits, batch, req_ids, bitmask):
-        for req_id, bits in zip(req_ids, bitmask, strict=True):
-            allowed = int(bits[0]) >> torch.arange(logits.size(1)) & 1
-            logits[batch.req_ids.index(req_id), allowed == 0] = -torch.inf
-
-    runner = object.__new__(GPUModelRunner)
-    runner.batch_sharder = None
-    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
-    runner.model_state = object.__new__(RwkvModelState)
+    runner = grammar_runner
     runner.model_state._sampler = runner.sampler = sampler
-    runner.model_state.structured_outputs_worker = runner.structured_outputs_worker = (
-        SimpleNamespace(apply_grammar_bitmask=mask)
-    )
     raw = torch.tensor([[0.0, 3.0, 1.0], [1.0, 2.0, 4.0], [2.0, 4.0, 3.0]])
     grammar = GrammarOutput(batch.req_ids[1:], np.ones((2, 1), dtype=np.int32))
     output, _, _ = runner.sample(raw, batch, grammar)
@@ -285,6 +295,93 @@ def test_rwkv_grammar_preserves_raw_scores(monkeypatch, mode, structured_only):
     torch.testing.assert_close(result.logprobs[2, 0], expected[2, 0])
     assert result.logprob_token_ids[2, 1] == raw[2].argmax()
     assert result.selected_token_ranks[2] == (1 if mode == "processed_logprobs" else 3)
+
+
+@pytest.mark.parametrize("drafts", [0, 1], ids=["zero-draft", "mixed-draft"])
+@pytest.mark.parametrize("mode", ["raw_logprobs", "raw_logits", "processed_logprobs"])
+def test_eagle_grammar_scores(monkeypatch, grammar_runner, drafts, mode):
+    from irwkv.platforms.cpu import CpuPlatform
+    from irwkv.sampling_params import SamplingParams
+    from irwkv.v1.core.sched.output import GrammarOutput
+    from irwkv.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from irwkv.v1.worker.gpu.sample import sampler
+    from irwkv.v1.worker.gpu.spec_decode import rejection_sampler as rejection
+    from irwkv.v1.worker.gpu.states import RequestState
+
+    def reject(logits, draft_logits, inputs, cu, *args, **kwargs):
+        counts = cu.diff()
+        tokens = torch.zeros(len(counts), 2, dtype=torch.long)
+        tokens[torch.arange(2) < counts[:, None]] = logits.argmax(-1)
+        return tokens, counts
+
+    def flatten(flat, tokens, stride, counts, *args, **kwargs):
+        flat.copy_(tokens[torch.arange(2) < counts[:, None]])
+
+    monkeypatch.setattr("irwkv.platforms.current_platform", CpuPlatform())
+    monkeypatch.setattr(
+        "irwkv.v1.worker.gpu.buffer_utils.is_uva_available", lambda: False
+    )
+    monkeypatch.setattr(sampler, "gumbel_sample", lambda x, *a, **kw: x.argmax(-1))
+    monkeypatch.setattr(
+        rejection, "gather_draft_sampled", lambda ids, pos, *a: (ids, pos)
+    )
+    monkeypatch.setattr(rejection, "rejection_sample", reject)
+    monkeypatch.setattr(
+        rejection, "_flatten_sampled_kernel", {(1,): flatten, (2,): flatten}
+    )
+    monkeypatch.setattr(rejection, "get_max_chunk_logits", lambda _: 2)
+    for module in (sampler, rejection):
+        monkeypatch.setattr(
+            module,
+            "get_num_sampled_and_rejected",
+            lambda n, seq, cu, *a: (n, cu.diff() - n),
+        )
+
+    device = torch.device("cpu")
+    config = SimpleNamespace(
+        reasoning_config=None,
+        speculative_config=object(),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="rwkv7s")),
+    )
+    runner = grammar_runner
+    runner.model_state._sampler = None
+    runner.sampler = sampler.Sampler(
+        config, 3, 3, device, RequestState(3, 8, 4, 3, device), logprobs_mode=mode
+    )
+    runner.speculator = SimpleNamespace(draft_logits=None)
+    runner.rejection_sampler = rejection.RejectionSampler(runner.sampler, 1)
+    batch = InputBatch.make_dummy(3, 3 + drafts, InputBuffers(3, 4, device))
+    batch.idx_mapping_np[:] = [2, 0, 1]
+    batch.idx_mapping.copy_(torch.from_numpy(batch.idx_mapping_np))
+    for slot in batch.idx_mapping_np:
+        runner.sampler.add_request(slot, SamplingParams(logprobs=1 if slot else None))
+    raw = torch.tensor([[0.0, 3.0, 1.0], [1.0, 2.0, 4.0], [0.0, 1.0, 2.0]])
+    if drafts:
+        # A draft on the ordinary request moves both grammar rows to chunk two.
+        batch.num_draft_tokens = 1
+        batch.num_scheduled_tokens[:] = [2, 1, 1]
+        batch.logits_indices = torch.arange(4)
+        batch.cu_num_logits_np[:] = [0, 2, 3, 4]
+        batch.cu_num_logits.copy_(torch.from_numpy(batch.cu_num_logits_np))
+        batch.expanded_idx_mapping = batch.idx_mapping[[0, 0, 1, 2]]
+        batch.expanded_local_pos = torch.tensor([0, 1, 0, 0])
+        raw = torch.cat((raw[:1], torch.tensor([[1.0, 2.0, 0.0]]), raw[1:]))
+    grammar = GrammarOutput(batch.req_ids[1:], np.ones((2, 1), dtype=np.int32))
+    output, counts, _ = runner.sample(raw, batch, grammar)
+    assert counts.tolist() == [1 + drafts, 1, 1]
+    assert output.sampled_token_ids[:, 0].tolist() == [1, 0, 0]
+    result = output.logprobs_tensors
+    assert result is not None
+    if drafts:
+        assert result.cu_num_generated_tokens == [0, 2, 3, 4]
+        assert output.sampled_token_ids[0, 1] == 1
+    if mode == "processed_logprobs":
+        raw[-1, 1:] = -torch.inf
+    expected = raw if mode == "raw_logits" else raw.log_softmax(-1)
+    torch.testing.assert_close(result.logprobs[-1, 0], expected[-1, 0])
+    torch.testing.assert_close(result.logprobs[0, 0], expected[0, 1])
+    assert result.logprob_token_ids[-1, 1] == raw[-1].argmax()
+    assert result.selected_token_ranks[-1] == (1 if mode == "processed_logprobs" else 3)
 
 
 def test_v2_runner_snapshots_late_interleave_adjustment(monkeypatch):

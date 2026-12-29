@@ -12,7 +12,7 @@ from irwkv.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_reje
 from irwkv.v1.worker.gpu.metrics.logits import get_num_nans
 from irwkv.v1.worker.gpu.sample.logprob import compute_topk_scores
 from irwkv.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
-from irwkv.v1.worker.gpu.sample.sampler import Sampler
+from irwkv.v1.worker.gpu.sample.sampler import RawGrammarLogits, Sampler
 from irwkv.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
 MAX_CHUNK_BYTES = 2**30
@@ -135,10 +135,16 @@ class RejectionSampler:
         self.num_drafts = num_drafts
 
     def __call__(
-        self, logits: torch.Tensor, batch: InputBatch, draft_logits: torch.Tensor | None
+        self,
+        logits: torch.Tensor,
+        batch: InputBatch,
+        draft_logits: torch.Tensor | None,
+        *,
+        raw_grammar: RawGrammarLogits | None = None,
     ) -> SamplerOutput:
         sampler = self.sampler
         states = sampler.sampling_states
+        num_nans = get_num_nans(logits) if sampler.compute_nans else None
         inputs, positions = gather_draft_sampled(
             batch.input_ids,
             batch.positions,
@@ -196,6 +202,8 @@ class RejectionSampler:
                 )
                 top_k, token_ids_count = dims
                 mode = sampler.logprobs_mode
+                if raw_grammar is not None:
+                    raw = raw_grammar.restore(raw, offset=lo)
                 logprob_chunks.append(
                     compute_topk_scores(
                         processed if mode.startswith("processed") else raw,
@@ -252,7 +260,7 @@ class RejectionSampler:
         return SamplerOutput(
             sampled_token_ids=output,
             logprobs_tensors=logprobs,
-            num_nans=get_num_nans(logits) if sampler.compute_nans else None,
+            num_nans=num_nans,
             num_sampled=counts,
             num_rejected=rejected,
             sampling_mask_tensors=masks,

@@ -1339,8 +1339,12 @@ class GPUModelRunner:
                 )
             logits = self.model.compute_logits(sample_hidden_states)
 
+        raw_grammar = None
         if grammar_output is not None and logits.shape[0] > 0:
-            # Apply grammar bitmask to the logits in-place.
+            assert self.sampler is not None
+            raw_grammar = self.sampler.save_raw_grammar_logits(
+                logits, input_batch, grammar_output.structured_output_request_ids
+            )
             assert self.structured_outputs_worker is not None
             self.structured_outputs_worker.apply_grammar_bitmask(
                 logits,
@@ -1361,10 +1365,15 @@ class GPUModelRunner:
                     self.rejection_sampler is not None and self.speculator is not None
                 )
                 sampler_output = self.rejection_sampler(
-                    logits, input_batch, self.speculator.draft_logits
+                    logits,
+                    input_batch,
+                    self.speculator.draft_logits,
+                    raw_grammar=raw_grammar,
                 )
             else:
-                sampler_output = self.sampler(logits, input_batch)
+                sampler_output = self.sampler(
+                    logits, input_batch, raw_grammar=raw_grammar
+                )
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
