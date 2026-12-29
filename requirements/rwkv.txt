@@ -2,9 +2,9 @@
 # pinned native extension lazily for the visible CUDA architecture.
 
 torch==2.13.0
-transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@c17d766cf1bab562afb0874e6308e05c8e2c6348
+transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@4e5c05744232718385116b9c3a514cd3ccca2c47
 tokenizers @ git+https://github.com/rwkv-rs/tokenizers-rwkv.git@c5d8dde5ff49c70e4656199d5033a84e03c21b2b#subdirectory=bindings/python
-FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@463deb64f2be0264c92e136d11a676da051040f4
+FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@a55ae9b14ecf2542efb0319ee9661afb709584c2
 flashinfer-python==0.7.2.post1
 ninja
 setuptools>=77.0.3,<81.0.0

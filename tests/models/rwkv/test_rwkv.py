@@ -2780,11 +2780,12 @@ def test_rwkv7s_shared_expert_matches_prefill_in_decode():
     ):
         torch.manual_seed(42)
         shared = Rwkv7sMLP(4096, 2048)
-        hidden = torch.randn(64, 4096)
+        hidden = torch.randn(449, 4096)
 
     prefill = shared(hidden)
-    decode = shared(hidden[:2])
-    torch.testing.assert_close(decode, prefill[:2], rtol=0, atol=0)
+    for rows in (2, 64, 448):
+        prefix = shared(hidden[:rows])
+        torch.testing.assert_close(prefix, prefill[:rows], rtol=0, atol=0)
 
 
 def test_rwkv7s_fused_moe_empty_tokens():
@@ -2975,7 +2976,11 @@ def test_rwkv_graph_and_checkpoint_reload(
     batch_size = num_tokens if decode else 1
     max_seqlen = 1 if decode else num_tokens
 
-    merged_lora = expert_weight_only and quantization == "nvfp4_mixed"
+    merged_lora = (
+        expert_weight_only
+        and quantization == "nvfp4_mixed"
+        and (not decode or reload_mode == "direct")
+    )
     lora = None
     if expert_weight_only and not merged_lora:
         lora = {**_LORA, "target_modules": ["r_proj"], "use_nora": False}
