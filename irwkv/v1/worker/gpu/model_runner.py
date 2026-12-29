@@ -520,6 +520,8 @@ class GPUModelRunner:
                 param = _get_parameter_for_reload(model, name)  # TODO: buffers?
                 param.copy_(loaded_weight)
                 loaded_weights.add(name)
+            if hasattr(model, "merge_lora_weights"):
+                model.merge_lora_weights(loaded_weights)
 
         # logging and validation
         counter_after_reloading = time.perf_counter()
