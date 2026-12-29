@@ -210,12 +210,14 @@ class Rwkv7sExperts(nn.Module):
                     self.register_buffer(f"{name}{suffix}", buffer)
                 self._load_weights_in_place = True
             else:
-                self.register_parameter(
-                    name,
-                    nn.Parameter(
-                        torch.empty(experts, rows, cols, dtype=torch.bfloat16)
-                    ),
-                )
+                if self.expert_weight_only:
+                    # Expose the checkpoint shape over cuTile's native storage.
+                    weight = torch.empty(
+                        (experts, cols, rows), dtype=torch.bfloat16
+                    ).transpose(1, 2)
+                else:
+                    weight = torch.empty(experts, rows, cols, dtype=torch.bfloat16)
+                self.register_parameter(name, nn.Parameter(weight))
 
     def forward(
         self,

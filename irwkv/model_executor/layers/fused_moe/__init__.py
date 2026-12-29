@@ -25,6 +25,7 @@ def _get_moe_layer(
     # by concurrent launches on separate streams.
     from flashinfer.fused_moe import (
         BackendOptions,
+        CuTileBf16Config,
         CuTileFp8PerTensorBf16Config,
         CuTileNvfp4Bf16Config,
         ExecutionConfig,
@@ -39,9 +40,15 @@ def _get_moe_layer(
     )
 
     candidate: (
-        CuTileFp8PerTensorBf16Config | CuTileNvfp4Bf16Config | SM12xNvfp4Bf16Config
+        CuTileBf16Config
+        | CuTileFp8PerTensorBf16Config
+        | CuTileNvfp4Bf16Config
+        | SM12xNvfp4Bf16Config
     )
-    if backend_key == "cutile_fp8_per_tensor":
+    if backend_key == "cutile_bf16":
+        candidate = CuTileBf16Config()
+        weight_format = QuantFormat.BF16
+    elif backend_key == "cutile_fp8_per_tensor":
         candidate = CuTileFp8PerTensorBf16Config()
         weight_format = QuantFormat.FP8PerTensor
     else:
@@ -133,7 +140,7 @@ def fused_moe(
     topk_weights = topk_weights.to(
         dtype=torch.float32, memory_format=torch.contiguous_format
     )
-    if precision == "bf16":
+    if precision == "bf16" and not expert_weight_only:
         from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
 
         return cutlass_fused_moe(
@@ -149,13 +156,19 @@ def fused_moe(
 
     from flashinfer.fused_moe import MoEActivationPack, MoEWeightPack
 
-    assert up_scale is not None and down_scale is not None
-    weights = {
-        "w1": up_proj,
-        "w2": down_proj,
-        "w1_scale": up_scale,
-        "w2_scale": down_scale,
-    }
+    if precision == "bf16":
+        backend_key = "cutile_bf16"
+        weights = {"w1": up_proj.transpose(1, 2), "w2": down_proj.transpose(1, 2)}
+    else:
+        assert up_scale is not None and down_scale is not None
+        weights = {
+            "w1": up_proj,
+            "w2": down_proj,
+            "w1_scale": up_scale,
+            "w2_scale": down_scale,
+        }
+        backend_key = "cutile_fp8_per_tensor"
+
     if precision == "nvfp4":
         assert up_global_scale is not None and down_global_scale is not None
         weights["w1_global_scale"] = up_global_scale
@@ -170,8 +183,6 @@ def fused_moe(
                 )
         else:
             backend_key = "sm12x_nvfp4_bf16"
-    else:
-        backend_key = "cutile_fp8_per_tensor"
 
     num_experts, intermediate_size, _ = up_proj.shape
     # Keep FlashInfer's default tuning range for normal batches.
@@ -199,8 +210,8 @@ def fused_moe(
             down_proj,
             topk_weights,
             topk_ids,
-            up_scale,
-            down_scale,
+            weights["w1_scale"],
+            weights["w2_scale"],
         )
     return cast(
         torch.Tensor,
