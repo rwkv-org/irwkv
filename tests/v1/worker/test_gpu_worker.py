@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from irwkv.platforms import current_platform
-from irwkv.utils.mem_constants import GiB_bytes
+from irwkv.utils.mem_constants import GiB_bytes, MiB_bytes
 from irwkv.v1.worker import gpu_worker, startup_plan
 from irwkv.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
 from irwkv.v1.worker.startup_plan import (
@@ -52,6 +52,43 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         assert counter.frame_count == 1
     finally:
         torch.set_num_threads(original_threads)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    or not torch.accelerator.is_available()
+    or torch.cuda.memory.get_allocator_backend() != "native",
+    reason="needs the native CUDA or ROCm allocator",
+)
+@create_new_process_for_each_test("spawn")
+def test_load_model_reuses_expert_scratch_segments():
+    """Successive experts should reuse a 20 MiB segment and leave larger blocks free."""
+
+    def load_model(**kwargs):
+        torch.accelerator.empty_cache()
+        baseline = torch.accelerator.memory_reserved()
+        large = torch.empty(64 * MiB_bytes, dtype=torch.uint8, device="cuda")
+        del large
+        reserved = []
+        for i in range(2):
+            buffers = [
+                torch.empty(size * MiB_bytes, dtype=torch.uint8, device="cuda")
+                for size in (4, 8, 8)
+            ]
+            if i == 0:
+                torch.accelerator.empty_cache()
+            reserved.append(torch.accelerator.memory_reserved() - baseline)
+            del buffers
+        assert reserved[0] < 64 * MiB_bytes
+        assert reserved[1] == reserved[0]
+
+    worker = object.__new__(gpu_worker.Worker)
+    worker.irwkv_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_cumem_allocator=False),
+        weight_transfer_config=None,
+    )
+    worker.model_runner = SimpleNamespace(load_model=load_model)
+    worker.load_model()
 
 
 @pytest.mark.skipif(

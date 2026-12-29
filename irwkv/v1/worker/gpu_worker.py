@@ -563,8 +563,9 @@ class Worker(WorkerBase):
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_irwkv_config(self.irwkv_config),
-            # 20 MiB is the minimum PyTorch allows for max_split_size_mb.
-            self._scoped_allocator_max_split(max_split_size_mb=20),
+            # Stay above PyTorch's 20 MiB segments so small allocations can
+            # reuse them between experts without splitting larger blocks.
+            self._scoped_allocator_max_split(max_split_size_mb=21),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
