@@ -3108,7 +3108,7 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
     )
     with torch.device("cuda"):
         experts = Rwkv7sExperts(config, precision=precision)
-        # Rounding this gain to BF16 before squaring would erase the increment.
+        # This gain rounds to 1 in BF16 until the expert update is added.
         gain = 1 + 2**-9
         for name, width in (("up_proj", 128), ("down_proj", 256)):
             multiplier = (gain if name == "up_proj" else 1) / width
@@ -3134,19 +3134,23 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
     with torch.cuda.graph(graph, stream=stream):
         actual = experts(hidden, ids, weights)
     graph.replay()
-    expected = (hidden.float() * gain).relu().square().bfloat16()
+    up = (hidden.float() * gain).bfloat16()
+    expected = up.float().relu().square().bfloat16()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     # Rank-one updates select the first column of each constant input row.
     for name in ("up_proj", "down_proj"):
         experts.get_parameter(name + "_lora_a")[:, 0, 0] = 1
-    gains = torch.arange(4, device="cuda", dtype=torch.bfloat16)
+    gains = (torch.arange(4, device="cuda", dtype=torch.float32) + 1) / 512
     experts.up_proj_lora_b[:, :, 0] = gains[:, None]
     experts.down_proj_lora_b[:, :, 0] = -1
-    ids.add_(1).remainder_(4)
+    # Token 2 gives expert 2 enough weight to expose premature base rounding.
+    ids.sub_(1).remainder_(4)
     graph.replay()
-    up = (values[:, None] * (gain + 0.5 * ids)).relu().square().bfloat16()
-    expected = (0.5 * up.float() * weights).sum(1, keepdim=True).bfloat16()
+    up = (values[:, None] * (gain + 0.5 * gains[ids])).bfloat16()
+    activated = up.float().relu().square().bfloat16()
+    down = (0.5 * activated.float()).bfloat16()
+    expected = (down.float() * weights).sum(1, keepdim=True).bfloat16()
     torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
 
 
