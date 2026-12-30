@@ -85,8 +85,9 @@ For native RWKV-7S routed LoRA use `--quantization nvfp4_mixed` and set
 config. Keep `expert_weight_only=False`. Both projections in each interior
 layer use FlashInfer per-token NVFP4 for the frozen base. The down projection
 reuses the packed weight tile for the change in squared ReLU activation.
-Both this change and the FP32 LoRA rank projection use two BF16 components
-with FP32 accumulation.
+The up epilogue scales the change by a power of two per routed row and
+splits it into two FP16 components. The down kernel accumulates both
+components in FP32. The LoRA factors and rank projection stay in FP32.
 The edge layers use W8A16. Expert outputs and the residual stream retain FP32
 through loop gates and pipeline transfers. TimeMix and shared projections
 consume BF16 normalized activations. The adapter factors follow the layout below.
