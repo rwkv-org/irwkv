@@ -300,7 +300,7 @@ class Eagle3Rwkv7sForCausalLM(
         return self.model.fc(
             torch.cat(
                 [
-                    norm(chunk)
+                    norm(chunk.to(norm.weight.dtype))
                     for norm, chunk in zip(self.model.fc_norm, chunks, strict=True)
                 ],
                 dim=-1,

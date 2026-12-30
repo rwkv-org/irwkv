@@ -136,6 +136,33 @@ def test_rwkv7s_expert_lora_quantization(rank, mode, requested, checkpoint, expe
         assert config.quantization == expected
 
 
+@pytest.mark.parametrize("method", ["none", "bf16", "fp8"])
+def test_rwkv7s_native_lora_requires_nvfp4(method):
+    config = SimpleNamespace(
+        architecture="Rwkv7sForCausalLM",
+        hf_config=SimpleNamespace(expert_lora_rank=16, native_nvfp4_lora=True),
+        quantization=method,
+        model_arch_config=SimpleNamespace(quantization_config=None),
+    )
+    with pytest.raises(ValueError, match="native_nvfp4_lora"):
+        ModelConfig._verify_quantization(config)
+
+
+@pytest.mark.parametrize("hidden,intermediate", [(128, 192), (192, 128)])
+def test_rwkv7s_native_lora_rejects_unaligned_experts(hidden, intermediate):
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=hidden,
+        moe_intermediate_size=intermediate,
+        expert_lora_rank=16,
+        native_nvfp4_lora=True,
+    )
+    with pytest.raises(ValueError, match="multiples of 128"):
+        Rwkv7sExperts(config, precision="nvfp4")
+
+
 @pytest.mark.parametrize("scale", [True, float("nan"), float("inf"), 1e39, -1e39])
 def test_rwkv7s_expert_lora_rejects_invalid_scale(scale):
     from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
@@ -3035,7 +3062,8 @@ def test_lm_format_enforcer_accepts_a_constrained_choice():
     assert not grammar.accept_tokens("request", [3])
 
 
-def test_rwkv7s_loop_gate_matches_packed_training_across_pp(monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+def test_rwkv7s_loop_gate_matches_packed_training_across_pp(monkeypatch, native):
     from irwkv.model_executor.models import rwkv7s
 
     pp = SimpleNamespace(is_first_rank=True, is_last_rank=False)
@@ -3044,7 +3072,10 @@ def test_rwkv7s_loop_gate_matches_packed_training_across_pp(monkeypatch):
     model = object.__new__(rwkv7s.Rwkv7sModel)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(
-        hidden_size=1, loop_layer_index_start=1, loop_layer_index_end=3
+        hidden_size=1,
+        loop_layer_index_start=1,
+        loop_layer_index_end=3,
+        native_nvfp4_lora=native,
     )
     model.rwkv_state = SimpleNamespace(state_dtype=torch.float32)
     model.loop_gate = torch.tensor([0.9], dtype=torch.float32)
@@ -3055,16 +3086,23 @@ def test_rwkv7s_loop_gate_matches_packed_training_across_pp(monkeypatch):
         4, 1, 1
     )
     model._embed = lambda *_: torch.zeros_like(x)
-    model.layers = [lambda *_: (x, r, x), lambda *_: (y, s, x)]
+    if native:
+        x, r, y, s = (a.float() for a in (x, r, y, s))
+    model.layers = [lambda *_: (x, r, x.bfloat16()), lambda *_: (y, s, x.bfloat16())]
     model.start_layer, model.end_layer = 0, 1
     prelude = model(None, None, None)
     pp.is_first_rank = False
     model.start_layer, model.end_layer = 1, 2
-    gated = model(None, prelude, None)
+    buffers = model.make_empty_intermediate_tensors(1, torch.bfloat16, "cpu")
+    assert buffers["v_first"].dtype == torch.bfloat16
+    for key, value in prelude.tensors.items():
+        assert buffers[key].dtype == value.dtype
+        buffers[key].copy_(value)
+    gated = model(None, buffers, None)
 
     before, after = x + r, y + s
     delta = after.float() - before.float()
-    expected = before + (delta * model.loop_gate).bfloat16()
+    expected = before + (delta * model.loop_gate).to(before.dtype)
     actual = gated["hidden_states"] + gated["residual"]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(gated["aux_0"], before, rtol=0, atol=0)
@@ -3092,11 +3130,14 @@ def test_rwkv7s_shared_expert_matches_prefill_in_decode():
         torch.testing.assert_close(prefix, prefill[:rows], rtol=0, atol=0)
 
 
-def test_rwkv7s_fused_moe_empty_tokens():
+@pytest.mark.parametrize("lora", [False, True])
+def test_rwkv7s_fused_moe_empty_tokens(lora):
     from irwkv.model_executor.layers.fused_moe import fused_moe
 
     hidden = torch.empty(0, 128, dtype=torch.bfloat16)
     packed = torch.empty(4, 128, 64, dtype=torch.uint8)
+    a = torch.empty(4, 16, 128, dtype=torch.bfloat16) if lora else None
+    b = torch.empty(4, 128, 16, dtype=torch.bfloat16) if lora else None
     output = fused_moe(
         hidden,
         packed,
@@ -3104,9 +3145,14 @@ def test_rwkv7s_fused_moe_empty_tokens():
         torch.empty(0, 2, dtype=torch.float32),
         torch.empty(0, 2, dtype=torch.int32),
         precision="nvfp4",
+        expert_weight_only=True,
+        up_proj_lora_a=a,
+        up_proj_lora_b=b,
+        down_proj_lora_a=a,
+        down_proj_lora_b=b,
     )
-    assert output.shape == hidden.shape
-    assert output.dtype == hidden.dtype and output.device == hidden.device
+    assert output.shape == hidden.shape and output.device == hidden.device
+    assert output.dtype == (torch.float32 if lora else hidden.dtype)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
@@ -3142,6 +3188,54 @@ def _require_rwkv7s_moe(precision, expert_weight_only):
             pytest.skip("FlashInfer BF16 cuTile MoE is unsupported on this device")
         if not is_cuda_tile_available():
             pytest.skip("FlashInfer weight-only MoE requires the cuTile compiler")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_rwkv7s_native_lora_per_token_graph():
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    _require_rwkv7s_moe("nvfp4", True)
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        moe_intermediate_size=256,
+        native_nvfp4_lora=True,
+        expert_lora_rank=16,
+    )
+    with torch.device("cuda"):
+        bank = Rwkv7sExperts(config, precision="nvfp4")
+        for name, width in (("up_proj", 128), ("down_proj", 256)):
+            bank.get_parameter(name).fill_(0x22)
+            bank.get_buffer(name + "_scale").fill_(0.5)
+            bank.get_buffer(name + "_global_scale").fill_(2 / width)
+            for suffix in ("_lora_a", "_lora_b"):
+                assert bank.get_parameter(name + suffix).dtype == torch.float32
+            bank.get_parameter(name + "_lora_a")[:, 0, 0] = 1
+        x = torch.ones((17, 128), dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 2]]).repeat(17, 1)
+        weights = torch.tensor([[0.25, 0.75]]).repeat(17, 1)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        bank(x, ids, weights)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = bank(x, ids, weights)
+    graph.replay()
+    baseline = actual.clone()
+    x[1::2].mul_(1024)
+    x[2::2].zero_()
+    graph.replay()
+    assert torch.equal(actual[0], baseline[0])
+    assert not actual[2::2].count_nonzero()
+    bank.up_proj_lora_b[:, :, 0] = 2**-12
+    graph.replay()
+    delta = actual[0] - baseline[0]
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(delta, torch.full_like(delta, 2**-11), rtol=0.02, atol=0)
+    assert torch.equal(bank(x[:1], ids[:1], weights[:1]), actual[:1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
@@ -3208,8 +3302,10 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
     assert _get_lora_workspace.cache_info() == eager_cache
     _get_lora_workspace.cache_clear()
     graph.replay()
-    up = (hidden.float() * gain).bfloat16()
-    expected = up.float().relu().square().bfloat16()
+    up = hidden.float() * gain
+    activated = up.relu().square()
+    high = activated.bfloat16()
+    expected = high.float() + (activated - high).bfloat16().float()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     # Rank-one updates select the first column of each constant input row.
@@ -3221,10 +3317,11 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
     # Token 2 gives expert 2 enough weight to expose premature base rounding.
     ids.sub_(1).remainder_(4)
     graph.replay()
-    up = (values[:, None] * (gain + 0.5 * gains[ids])).bfloat16()
-    activated = up.float().relu().square().bfloat16()
-    down = (0.5 * activated.float()).bfloat16()
-    expected = (down.float() * weights).sum(1, keepdim=True).bfloat16()
+    up = values[:, None] * (gain + 0.5 * gains[ids])
+    activated = up.float().relu().square()
+    high = activated.bfloat16()
+    down = 0.5 * high.float() + (activated - high).bfloat16().float()
+    expected = (down * weights).sum(1, keepdim=True)
     torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
 
 
@@ -3686,8 +3783,12 @@ def tiny_rwkv7s_checkpoint(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
+def test_rwkv7s_llm_matches_hf_greedy(
+    monkeypatch, irwkv_runner, tiny_rwkv7s_checkpoint
+):
     from transformers import Rwkv7sForCausalLM
+
+    monkeypatch.setenv("IRWKV_GPU_SYNC_CHECK", "error")
 
     prompts = [[3, 11, 3, 11, 3, 17], [11, 5, 9, 11, 5]]
     reference = Rwkv7sForCausalLM.from_pretrained(
@@ -4032,6 +4133,9 @@ def test_rwkv7s_eagle3_draft_matches_hf_and_rolls_back(
         generator=torch.Generator(device=device).manual_seed(19),
     )
     projected = draft.combine_hidden_states(features)
+    torch.testing.assert_close(
+        draft.combine_hidden_states(features.float()), projected, rtol=0, atol=0
+    )
     torch.testing.assert_close(
         projected, reference.model.combine_hidden_states(features)
     )

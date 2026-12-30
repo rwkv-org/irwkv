@@ -920,7 +920,10 @@ class RwkvFeedForward(nn.Module):
 def _use_fp8_dense(config: Any, quantization: str | None) -> bool:
     return quantization in ("fp8", "nvfp4_mixed") and not (
         config.architecture_version == "rwkv7s"
-        and getattr(config, "expert_weight_only", False) is True
+        and (
+            getattr(config, "expert_weight_only", False) is True
+            or getattr(config, "native_nvfp4_lora", False) is True
+        )
     )
 
 

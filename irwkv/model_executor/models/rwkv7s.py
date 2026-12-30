@@ -57,23 +57,21 @@ class Rwkv7sStateLayer(RwkvStateLayer):
         flashrwkv2 = _load_flashrwkv2()
         slots = metadata.rosa_slot_indices
         assert slots is not None
-        if metadata.is_live:
-            return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
-                metadata.cu_seqlens,
-                slots,
-                state_pool_size=self.rosa_state.lengths.numel(),
-                token_capacity=metadata.token_capacity,
-                sequence_capacity=metadata.sequence_capacity,
-                max_seqlen_capacity=metadata.max_seqlen_capacity,
-                num_active_tokens=metadata.num_active_tokens,
-                num_active_sequences=metadata.num_active_sequences,
-            )
+        # Live tickets keep ROSA capacity checks on the device in eager mode too.
+        tokens = metadata.num_active_tokens
+        sequences = metadata.num_active_sequences
+        if not metadata.is_live:
+            tokens = metadata.cu_seqlens[-1:]
+            sequences = metadata.cu_seqlens.new_full((1,), metadata.batch_size)
         return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
             metadata.cu_seqlens,
             slots,
             state_pool_size=self.rosa_state.lengths.numel(),
-            total_tokens=metadata.token_capacity,
-            max_seqlen=metadata.max_seqlen,
+            token_capacity=metadata.token_capacity,
+            sequence_capacity=metadata.sequence_capacity,
+            max_seqlen_capacity=metadata.max_seqlen_capacity,
+            num_active_tokens=tokens,
+            num_active_sequences=sequences,
         )
 
     def warmup_live_metadata(self, metadata: RwkvAttentionMetadata) -> None:
@@ -174,18 +172,32 @@ class Rwkv7sExperts(nn.Module):
         hidden = config.hidden_size
         intermediate = config.moe_intermediate_size
         self.precision = precision
+        self.native_nvfp4_lora = getattr(config, "native_nvfp4_lora", False) is True
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
         rank = get_rwkv7s_expert_lora_rank(config)
         scale = getattr(config, "expert_lora_scale", 1.0)
+        if self.native_nvfp4_lora and (not rank or self.expert_weight_only):
+            raise ValueError(
+                "native_nvfp4_lora needs adapters and expert_weight_only=False"
+            )
+        if self.native_nvfp4_lora and (hidden % 128 or intermediate % 128):
+            raise ValueError(
+                "native_nvfp4_lora requires hidden_size and moe_intermediate_size "
+                "to be multiples of 128"
+            )
         if rank:
-            if not self.expert_weight_only:
-                raise ValueError("expert_lora_rank requires expert_weight_only=True")
+            if not (self.expert_weight_only or self.native_nvfp4_lora):
+                raise ValueError(
+                    "expert_lora_rank requires expert_weight_only=True "
+                    "or native_nvfp4_lora=True"
+                )
             if not (
                 type(scale) in (int, float)
                 and abs(scale) <= torch.finfo(torch.float32).max
             ):
                 raise ValueError("expert_lora_scale must be a finite FP32 number")
         self.expert_lora_scale = scale
+        factor_dtype = torch.float32 if self.native_nvfp4_lora else torch.bfloat16
         # Consume each projection before the transfer buffer is reused.
         self._load_weights_in_place = True
         for name, rows, cols in (
@@ -195,7 +207,7 @@ class Rwkv7sExperts(nn.Module):
             if rank:
                 for suffix, shape in (("a", (rank, cols)), ("b", (rows, rank))):
                     factor = nn.Parameter(
-                        torch.zeros(experts, *shape, dtype=torch.bfloat16),
+                        torch.zeros(experts, *shape, dtype=factor_dtype),
                         requires_grad=False,
                     )
                     set_weight_attrs(factor, {"dummy_weight_value": 0.0})
@@ -255,7 +267,9 @@ class Rwkv7sExperts(nn.Module):
             topk_weights,
             topk_ids,
             precision=self.precision,
-            expert_weight_only=self.expert_weight_only,
+            expert_weight_only=self.expert_weight_only
+            or (self.native_nvfp4_lora and self.precision == "fp8"),
+            native_nvfp4_lora=self.native_nvfp4_lora,
             up_scale=getattr(self, "up_proj_scale", None),
             down_scale=getattr(self, "down_proj_scale", None),
             up_global_scale=getattr(self, "up_proj_global_scale", None),
@@ -334,8 +348,10 @@ class Rwkv7sFeedForward(nn.Module):
                 validated_metadata=metadata.validated_metadata,
             )
         )
+        routed = self.experts(mixed, experts, weights)
+        wide = routed.dtype == torch.float32
         output = flashrwkv2.infer_cmix_deepembed_rosa_forward_varlen(
-            self.experts(mixed, experts, weights),
+            routed,
             self.shared_experts(mixed),
             normed=normed,
             input_ids=input_ids,
@@ -346,8 +362,10 @@ class Rwkv7sFeedForward(nn.Module):
             rosa_tokens=rosa_tokens,
             rosa_emb=self.rosa_emb.weight,
             rosa_proj=self.rosa_proj.weight,
+            residual=summed if wide else None,
         )
-        return output, summed
+        # The wide epilogue already added the residual.
+        return output, summed.zero_() if wide else summed
 
 
 class Rwkv7sDecoderLayer(RwkvDecoderLayer):
@@ -366,12 +384,18 @@ class Rwkv7sDecoderLayer(RwkvDecoderLayer):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if metadata is None:
             # The profile run has no cache allocation yet.
-            mixed, value = self.linear_attn.profile_forward(hidden_states)
+            mixed, value = self.linear_attn.profile_forward(
+                hidden_states.to(self.mlp.x_k.dtype)
+            )
             scores, routes = (mixed.float() @ self.mlp.gate.weight.T).topk(
                 self.mlp.gate.top_k
             )
             hidden_states = self.mlp.experts(mixed, routes, scores.sigmoid())
-            return hidden_states + self.mlp.shared_experts(mixed), residual, value
+            return (
+                (hidden_states + self.mlp.shared_experts(mixed)).to(residual.dtype),
+                residual,
+                value,
+            )
 
         assert state is not None and input_ids is not None and rosa_tokens is not None
         attention_shift, wkv_state, feed_forward_shift = state
@@ -387,7 +411,7 @@ class Rwkv7sDecoderLayer(RwkvDecoderLayer):
         )
         hidden_states, residual = self.mlp(
             residual,
-            attention_output,
+            attention_output.to(residual.dtype),
             self.post_attention_layernorm,
             feed_forward_shift,
             metadata,
@@ -411,6 +435,9 @@ class Rwkv7sModel(RwkvModel):
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.aux_hidden_state_layers = layers
+        self.native_nvfp4_lora = (
+            getattr(self.config, "native_nvfp4_lora", False) is True
+        )
         keys = [
             "hidden_states",
             "residual",
@@ -419,7 +446,11 @@ class Rwkv7sModel(RwkvModel):
             *(f"aux_{i}" for i in dict.fromkeys(layers)),
         ]
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            keys, self.config.hidden_size
+            keys,
+            self.config.hidden_size,
+            fp32_keys={key for key in keys if key != "v_first"}
+            if self.native_nvfp4_lora
+            else None,
         )
 
     def forward(
@@ -430,6 +461,8 @@ class Rwkv7sModel(RwkvModel):
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             hidden_states = self._embed(input_ids, inputs_embeds)
+            if self.native_nvfp4_lora:
+                hidden_states = hidden_states.float()
             residual = torch.zeros_like(hidden_states)
             v_first = None
             prelude_hidden = hidden_states
@@ -482,7 +515,7 @@ class Rwkv7sModel(RwkvModel):
             if idx not in output_layers:
                 continue
 
-            # Packed training rounds each block output to BF16 before the gate.
+            # Use the residual stream dtype for both inputs to the loop gate.
             summed = hidden_states + residual
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_states[idx] = summed
@@ -490,7 +523,7 @@ class Rwkv7sModel(RwkvModel):
                 prelude_hidden = summed
             elif idx == loop_mid - 1:
                 delta = summed.float() - prelude_hidden.float()
-                # The next fused post-norm adds the BF16 update to the prelude.
+                # The next fused post-norm adds the gated update to the prelude.
                 hidden_states = (delta * self.loop_gate).to(prelude_hidden.dtype)
                 residual = prelude_hidden
                 del summed, delta

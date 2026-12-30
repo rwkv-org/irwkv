@@ -250,6 +250,9 @@ WHT = "WHT"
 CANN = "CANN"
 
 [tool.uv]
+# FlashInfer grouped BF16 requires cuDNN >= 9.21. Match the learner's CUDA 13
+# backend while retaining the Torch ABI used by the RWKV extensions.
+override-dependencies = ["nvidia-cudnn-cu13==9.24.0.43; sys_platform == 'linux'"]
 no-build-isolation-package = ["torch"]
 # irwkv depends on oss-harmony, a fork that ships the same `openai_harmony`
 # module without downloading tiktoken vocabularies at runtime. Installing

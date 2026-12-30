@@ -1002,6 +1002,14 @@ class ModelConfig:
             rank = get_rwkv7s_expert_lora_rank(self.hf_config)
             if rank and self.quantization is None and checkpoint_config is None:
                 self.quantization = getattr(self.hf_config, "low_precision_mode", None)
+            if getattr(self.hf_config, "native_nvfp4_lora", False) is True:
+                method = self.quantization or (checkpoint_config or {}).get(
+                    "quant_method", "nvfp4_mixed"
+                )
+                if not rank or method != "nvfp4_mixed":
+                    raise ValueError(
+                        "native_nvfp4_lora requires expert adapters and nvfp4_mixed"
+                    )
         if self.quantization in ("none", "bf16"):
             if checkpoint_config is not None:
                 raise ValueError(
