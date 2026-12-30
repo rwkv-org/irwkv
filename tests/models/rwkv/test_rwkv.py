@@ -148,6 +148,21 @@ def test_rwkv7s_native_lora_requires_nvfp4(method):
         ModelConfig._verify_quantization(config)
 
 
+@pytest.mark.parametrize("hidden,intermediate", [(128, 192), (192, 128)])
+def test_rwkv7s_native_lora_rejects_unaligned_experts(hidden, intermediate):
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=hidden,
+        moe_intermediate_size=intermediate,
+        expert_lora_rank=16,
+        native_nvfp4_lora=True,
+    )
+    with pytest.raises(ValueError, match="multiples of 128"):
+        Rwkv7sExperts(config, precision="nvfp4")
+
+
 @pytest.mark.parametrize("scale", [True, float("nan"), float("inf"), 1e39, -1e39])
 def test_rwkv7s_expert_lora_rejects_invalid_scale(scale):
     from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
@@ -4112,6 +4127,9 @@ def test_rwkv7s_eagle3_draft_matches_hf_and_rolls_back(
         generator=torch.Generator(device=device).manual_seed(19),
     )
     projected = draft.combine_hidden_states(features)
+    torch.testing.assert_close(
+        draft.combine_hidden_states(features.float()), projected, rtol=0, atol=0
+    )
     torch.testing.assert_close(
         projected, reference.model.combine_hidden_states(features)
     )

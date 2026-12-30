@@ -182,6 +182,11 @@ class Rwkv7sExperts(nn.Module):
             raise ValueError(
                 "native_nvfp4_lora needs adapters and expert_weight_only=False"
             )
+        if self.native_nvfp4_lora and (hidden % 128 or intermediate % 128):
+            raise ValueError(
+                "native_nvfp4_lora requires hidden_size and moe_intermediate_size "
+                "to be multiples of 128"
+            )
         if rank:
             if not (self.expert_weight_only or self.native_nvfp4_lora):
                 raise ValueError(
