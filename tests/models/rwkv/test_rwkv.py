@@ -3783,8 +3783,12 @@ def tiny_rwkv7s_checkpoint(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_rwkv7s_llm_matches_hf_greedy(irwkv_runner, tiny_rwkv7s_checkpoint):
+def test_rwkv7s_llm_matches_hf_greedy(
+    monkeypatch, irwkv_runner, tiny_rwkv7s_checkpoint
+):
     from transformers import Rwkv7sForCausalLM
+
+    monkeypatch.setenv("IRWKV_GPU_SYNC_CHECK", "error")
 
     prompts = [[3, 11, 3, 11, 3, 17], [11, 5, 9, 11, 5]]
     reference = Rwkv7sForCausalLM.from_pretrained(

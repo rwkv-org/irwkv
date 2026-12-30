@@ -57,23 +57,21 @@ class Rwkv7sStateLayer(RwkvStateLayer):
         flashrwkv2 = _load_flashrwkv2()
         slots = metadata.rosa_slot_indices
         assert slots is not None
-        if metadata.is_live:
-            return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
-                metadata.cu_seqlens,
-                slots,
-                state_pool_size=self.rosa_state.lengths.numel(),
-                token_capacity=metadata.token_capacity,
-                sequence_capacity=metadata.sequence_capacity,
-                max_seqlen_capacity=metadata.max_seqlen_capacity,
-                num_active_tokens=metadata.num_active_tokens,
-                num_active_sequences=metadata.num_active_sequences,
-            )
+        # Live tickets keep ROSA capacity checks on the device in eager mode too.
+        tokens = metadata.num_active_tokens
+        sequences = metadata.num_active_sequences
+        if not metadata.is_live:
+            tokens = metadata.cu_seqlens[-1:]
+            sequences = metadata.cu_seqlens.new_full((1,), metadata.batch_size)
         return flashrwkv2.prepare_tmix_wkv7_recurrent_metadata(
             metadata.cu_seqlens,
             slots,
             state_pool_size=self.rosa_state.lengths.numel(),
-            total_tokens=metadata.token_capacity,
-            max_seqlen=metadata.max_seqlen,
+            token_capacity=metadata.token_capacity,
+            sequence_capacity=metadata.sequence_capacity,
+            max_seqlen_capacity=metadata.max_seqlen_capacity,
+            num_active_tokens=tokens,
+            num_active_sequences=sequences,
         )
 
     def warmup_live_metadata(self, metadata: RwkvAttentionMetadata) -> None:
