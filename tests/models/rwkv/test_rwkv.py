@@ -3121,9 +3121,14 @@ def _require_rwkv7s_moe(precision, expert_weight_only):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-@pytest.mark.parametrize(("precision", "tokens"), [("fp8", 3), ("nvfp4", 65)])
+@pytest.mark.parametrize(
+    ("precision", "tokens", "intermediate"),
+    [("fp8", 3, 256), ("nvfp4", 3, 192), ("nvfp4", 65, 256)],
+)
 @torch.inference_mode()
-def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens):
+def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
+    precision, tokens, intermediate
+):
     from irwkv.model_executor.layers.fused_moe import _get_lora_workspace
     from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
 
@@ -3131,7 +3136,7 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
     config = SimpleNamespace(
         num_experts=4,
         hidden_size=128,
-        moe_intermediate_size=256,
+        moe_intermediate_size=intermediate,
         expert_weight_only=True,
         expert_lora_rank=16,
         expert_lora_scale=0.5,
@@ -3140,7 +3145,10 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
         experts = Rwkv7sExperts(config, precision=precision)
         # This gain rounds to 1 in BF16 until the expert update is added.
         gain = 1 + 2**-9
-        for name, width in (("up_proj", 128), ("down_proj", 256)):
+        for name, width in (
+            ("up_proj", config.hidden_size),
+            ("down_proj", config.moe_intermediate_size),
+        ):
             multiplier = (gain if name == "up_proj" else 1) / width
             weight = experts.get_parameter(name)
             scale = experts.get_buffer(name + "_scale")
@@ -3152,7 +3160,7 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(precision, tokens
                 weight.fill_(1)
                 scale.fill_(multiplier)
         values = (torch.arange(tokens) % 3 - 1).float()
-        hidden = values[:, None].expand(-1, 128).contiguous().bfloat16()
+        hidden = values[:, None].expand(-1, config.hidden_size).contiguous().bfloat16()
         ids = (torch.arange(tokens)[:, None] + torch.tensor([3, 1])) % 4
         weights = torch.tensor([[0.25, 0.75]]).repeat(tokens, 1)
 
