@@ -199,6 +199,7 @@ class Rwkv7sExperts(nn.Module):
             ):
                 raise ValueError("expert_lora_scale must be a finite FP32 number")
         self.expert_lora_scale = scale
+        factor_dtype = torch.float32 if self.native_nvfp4_lora else torch.bfloat16
         # Consume each projection before the transfer buffer is reused.
         self._load_weights_in_place = True
         for name, rows, cols in (
@@ -208,7 +209,7 @@ class Rwkv7sExperts(nn.Module):
             if rank:
                 for suffix, shape in (("a", (rank, cols)), ("b", (rows, rank))):
                     factor = nn.Parameter(
-                        torch.zeros(experts, *shape, dtype=torch.bfloat16),
+                        torch.zeros(experts, *shape, dtype=factor_dtype),
                         requires_grad=False,
                     )
                     set_weight_attrs(factor, {"dummy_weight_value": 0.0})

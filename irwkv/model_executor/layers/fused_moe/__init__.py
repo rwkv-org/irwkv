@@ -221,6 +221,9 @@ def _cutile_lora_moe(
         routing = moe._permute(topk_ids, experts, block_size, workspace)
 
     if native_nvfp4_lora:
+        h = flashrwkv2.cmix_routed_lora_h(
+            hidden_states, up_lora[0], *routing, block_size=block_size, top_k=top_k
+        )
         if precision == "nvfp4":
 
             def pack(key: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -230,52 +233,37 @@ def _cutile_lora_moe(
                     weights[f"{key}_global_scale"],
                 )
 
-            up = cmix_grouped_nvfp4_mm(hidden_states, pack("w1"), *layout, top_k=top_k)
+            activated, parts = cmix_grouped_nvfp4_mm(
+                hidden_states,
+                pack("w1"),
+                *layout,
+                top_k=top_k,
+                up_lora=(h, up_lora[1], scaling),
+            )
         else:
             up = scratch[: assignments * intermediate].view(assignments, intermediate)
             project("w1", top_k, hidden_states, up)
-        h = flashrwkv2.cmix_routed_lora_h(
-            hidden_states, up_lora[0], *routing, block_size=block_size, top_k=top_k
-        )
-        activated = flashrwkv2.cmix_routed_lora_expand(
-            h,
-            up_lora[1],
-            up,
-            *routing,
-            block_size=block_size,
-            scaling=scaling,
-            relu_squared=True,
-        )
-        h = flashrwkv2.cmix_routed_lora_h(
-            activated, down_lora[0], *routing, block_size=block_size, top_k=1
-        )
-        if precision == "nvfp4":
-            result = flashrwkv2.cmix_grouped_nvfp4_down(
-                activated, up, pack("w2"), layout, h, down_lora[1], scaling
-            )
-        else:
-            frozen = up.relu().square()
-            tail = torch.empty(
-                (assignments, hidden), dtype=torch.float32, device=up.device
-            )
-
-            def down(rows: torch.Tensor) -> torch.Tensor:
-                high = rows.bfloat16()
-                out = torch.empty_like(tail)
-                project("w2", 1, high, out)
-                project("w2", 1, (rows - high).bfloat16(), tail)
-                return out.add_(tail)
-
-            delta = flashrwkv2.cmix_routed_lora_expand(
+            activated, parts = flashrwkv2.cmix_routed_lora_expand(
                 h,
-                down_lora[1],
-                down(activated - frozen),
+                up_lora[1],
+                up,
                 *routing,
                 block_size=block_size,
                 scaling=scaling,
-                relu_squared=False,
+                relu_squared=True,
+                split_output=True,
             )
-            result = down(frozen).add_(delta)
+        h = flashrwkv2.cmix_routed_lora_h(
+            activated, down_lora[0], *routing, block_size=block_size, top_k=1
+        )
+        down = (
+            pack("w2")
+            if precision == "nvfp4"
+            else (weights["w2"], None, weights["w2_scale"])
+        )
+        result = flashrwkv2.cmix_grouped_lora_down(
+            parts, down, *routing, block_size, h, down_lora[1], scaling
+        )
         return _combine_lora(result, topk_weights)
 
     x = hidden_states

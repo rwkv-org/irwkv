@@ -3209,6 +3209,8 @@ def test_rwkv7s_native_lora_per_token_graph():
             bank.get_parameter(name).fill_(0x22)
             bank.get_buffer(name + "_scale").fill_(0.5)
             bank.get_buffer(name + "_global_scale").fill_(2 / width)
+            for suffix in ("_lora_a", "_lora_b"):
+                assert bank.get_parameter(name + suffix).dtype == torch.float32
             bank.get_parameter(name + "_lora_a")[:, 0, 0] = 1
         x = torch.ones((17, 128), dtype=torch.bfloat16)
         ids = torch.tensor([[0, 2]]).repeat(17, 1)
