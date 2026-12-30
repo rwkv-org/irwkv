@@ -660,7 +660,9 @@ def make_layers(
 _model_to_pp_missing_layer_names: dict[int, list[str]] = {}
 
 
-def make_empty_intermediate_tensors_factory(keys: list[str], hidden_size: int):
+def make_empty_intermediate_tensors_factory(
+    keys: list[str], hidden_size: int, *, fp32_keys: set[str] | None = None
+):
     def make_empty_intermediate_tensors(
         batch_size: int,
         dtype: torch.dtype,
@@ -668,7 +670,11 @@ def make_empty_intermediate_tensors_factory(keys: list[str], hidden_size: int):
     ) -> IntermediateTensors:
         return IntermediateTensors(
             {
-                key: torch.zeros((batch_size, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros(
+                    (batch_size, hidden_size),
+                    dtype=torch.float32 if fp32_keys and key in fp32_keys else dtype,
+                    device=device,
+                )
                 for key in keys
             }
         )

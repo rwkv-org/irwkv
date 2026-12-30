@@ -80,7 +80,16 @@ Graphs remain enabled with the default CUDA configuration.
 
 ### Quantizing only routed experts
 
-For RWKV-7S rollouts, pass `hf_overrides={"expert_weight_only": True}` to
+For native RWKV-7S routed LoRA use `--quantization nvfp4_mixed` and set
+`native_nvfp4_lora=True` and `expert_lora_rank` to the adapter rank in the HF
+config. Keep `expert_weight_only=False`. Both projections in each interior
+layer use FlashInfer per-token NVFP4. After squared ReLU the down projection
+processes the frozen activation and its change in independently scaled rows.
+The edge layers use W8A16. Expert outputs and the residual stream retain FP32
+through loop gates and pipeline transfers. TimeMix and shared projections
+consume BF16 normalized activations. The adapter factors follow the layout below.
+
+For weight-only RWKV-7S rollouts, pass `hf_overrides={"expert_weight_only": True}` to
 `LLM` or use `--hf-overrides '{"expert_weight_only":true}'` on the CLI.
 With `--quantization fp8`, all routed experts use FlashInfer W8A16.
 With `--quantization nvfp4_mixed`, interior layers use W4A16 and the configured
@@ -107,7 +116,7 @@ For standard Transformers inference, use the merged export. With a positive
 `expert_lora_rank` and no checkpoint `quantization_config`, irwkv defaults to
 the HF `low_precision_mode` (`bf16`, `fp8`, or `nvfp4_mixed`). The default
 remains `nvfp4_mixed` when the field is absent. An explicit `--quantization`
-overrides this preference. Use `bf16` to disable quantization.
+overrides this preference for weight-only models. Native NVFP4 LoRA requires `nvfp4_mixed`.
 
 A base checkpoint may omit all expert factors, which start at zero. Send all
 factors together in one update, possibly across multiple packets. After the

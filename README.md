@@ -71,6 +71,10 @@ flowchart LR
 - **Python 3.11–3.14** (Python 3.12 recommended), managed with [`uv`](https://docs.astral.sh/uv/)
 - System **CUDA Toolkit** matching PyTorch `2.13.0`, **CMake >= 3.26.1**, **Ninja**, and a **Rust toolchain** (required for building the optional `irwkv-rs` frontend and `tokenizers-rwkv`)
 
+The CUDA 13 environment uses the same cuDNN 9.24.0.43 override as TRWKV.
+FlashInfer grouped BF16 needs cuDNN 9.21 or later. Run the installation
+commands from the project root so uv applies the project override.
+
 ### Install from Source
 
 Create a dedicated project `.venv` and install the pinned build and RWKV runtime dependencies (`torch==2.13.0` and Git revisions for `FlashRWKV2` (version `0.2.0a12`), `transformers-rwkv` and `tokenizers-rwkv`):

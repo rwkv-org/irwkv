@@ -153,11 +153,10 @@ def _cutile_lora_moe(
     up_lora: tuple[torch.Tensor, torch.Tensor],
     down_lora: tuple[torch.Tensor, torch.Tensor],
     scaling: float,
+    native_nvfp4_lora: bool,
 ) -> torch.Tensor:
-    import cuda.tile as ct
     import flashrwkv2
     from flashinfer.fused_moe.cutile import fp8, moe
-    from flashinfer.fused_moe.cutile.indexing import needs_int64_indexing
 
     tokens, hidden = hidden_states.shape
     top_k = topk_ids.shape[1]
@@ -212,6 +211,50 @@ def _cutile_lora_moe(
                 )
 
     routing = moe._permute(topk_ids, experts, block_size, workspace)
+    if native_nvfp4_lora and precision == "nvfp4":
+        from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
+
+        ids, order = topk_ids.flatten().sort()
+        indptr = torch.searchsorted(
+            ids,
+            torch.arange(experts + 1, device=ids.device, dtype=ids.dtype),
+            out_int32=True,
+        )
+        layout = cmix_grouped_nvfp4_layout(ids, indptr, order)
+
+        def pack(key: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            return (
+                weights[key],
+                weights[f"{key}_scale"].view(torch.uint8),
+                weights[f"{key}_global_scale"],
+            )
+
+        up = cmix_grouped_nvfp4_mm(hidden_states, pack("w1"), *layout, top_k=top_k)
+        activated = flashrwkv2.infer_cmix_routed_lora_bf16(
+            hidden_states,
+            up,
+            *up_lora,
+            *routing,
+            block_size=block_size,
+            top_k=top_k,
+            scaling=scaling,
+            relu_squared=True,
+            fp32_output=True,
+        )
+        down = cmix_grouped_nvfp4_mm(activated, pack("w2"), *layout, base_up=up)
+        result = flashrwkv2.infer_cmix_routed_lora_bf16(
+            activated.bfloat16(),
+            down,
+            *down_lora,
+            *routing,
+            block_size=block_size,
+            top_k=1,
+            scaling=scaling,
+            relu_squared=False,
+            fp32_output=True,
+        )
+        return _combine_lora(result, topk_weights)
+
     x = hidden_states
     low = None
     for key, (a, b), k, relu_squared in (
@@ -266,7 +309,18 @@ def _cutile_lora_moe(
             fp32_output=True,
         )
 
-    output = torch.empty_like(hidden_states, dtype=torch.float32)
+    return _combine_lora(x, topk_weights)
+
+
+def _combine_lora(x: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+    import cuda.tile as ct
+    from flashinfer.fused_moe.cutile import moe
+    from flashinfer.fused_moe.cutile.indexing import needs_int64_indexing
+
+    tokens, top_k = topk_weights.shape
+    hidden = x.shape[-1]
+    stream = torch.cuda.current_stream(x.device)
+    output = x.new_empty((tokens, hidden), dtype=torch.float32)
     tile_h = moe._combine_tile_h(tokens, hidden)
     ct.launch(
         stream,
@@ -293,6 +347,7 @@ def fused_moe(
     *,
     precision: str = "bf16",
     expert_weight_only: bool = False,
+    native_nvfp4_lora: bool = False,
     up_scale: torch.Tensor | None = None,
     down_scale: torch.Tensor | None = None,
     up_global_scale: torch.Tensor | None = None,
@@ -369,6 +424,7 @@ def fused_moe(
             (up_proj_lora_a, up_proj_lora_b),
             (down_proj_lora_a, down_proj_lora_b),
             expert_lora_scale,
+            native_nvfp4_lora,
         )
 
     num_experts, intermediate_size, _ = up_proj.shape
