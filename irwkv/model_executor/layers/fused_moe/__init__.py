@@ -155,9 +155,9 @@ def _cutile_lora_moe(
     scaling: float,
 ) -> torch.Tensor:
     import cuda.tile as ct
-    from flashinfer.fused_moe.cutile import fp4, fp8, moe
+    import flashrwkv2
+    from flashinfer.fused_moe.cutile import fp8, moe
     from flashinfer.fused_moe.cutile.indexing import needs_int64_indexing
-    from flashrwkv2 import infer_cmix_routed_lora_bf16
 
     tokens, hidden = hidden_states.shape
     top_k = topk_ids.shape[1]
@@ -176,34 +176,38 @@ def _cutile_lora_moe(
         block_size,
         stream.cuda_stream,
     )
-    scratch = torch.empty(
-        assignments * max(intermediate, hidden),
-        dtype=torch.float32,
-        device=hidden_states.device,
-    )
+    if precision != "nvfp4":
+        scratch = torch.empty(
+            assignments * max(intermediate, hidden),
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+        config = moe.GemmConfig(tile_n=128, tile_k=128, occupancy=2)
     routing = moe._permute(topk_ids, experts, block_size, workspace)
-    config = moe.GemmConfig(tile_n=128, tile_k=128, occupancy=2)
     x = hidden_states
     for key, (a, b), k, relu_squared in (
         ("w1", up_lora, top_k, True),
         ("w2", down_lora, 1, False),
     ):
-        # Unsorted output keeps each route in its original token/top-k slot.
-        base = scratch[: assignments * b.shape[1]].view(assignments, b.shape[1])
         if precision == "nvfp4":
-            fp4._grouped_gemm_w4a16_launch(
+            x = flashrwkv2.infer_cmix_routed_lora_nvfp4(
                 x,
                 weights[key],
                 weights[f"{key}_scale"],
                 weights[f"{key}_global_scale"],
+                a,
+                b,
                 *routing,
-                base,
-                top_k=k,
                 block_size=block_size,
-                config=config,
-                scale_block_size=16,
+                top_k=k,
+                scaling=scaling,
+                relu_squared=relu_squared,
             )
-        elif precision == "fp8":
+            continue
+
+        # Unsorted output keeps each route in its original token/top-k slot.
+        base = scratch[: assignments * b.shape[1]].view(assignments, b.shape[1])
+        if precision == "fp8":
             fp8.grouped_gemm(
                 x,
                 workspace.activation_out,
@@ -228,7 +232,7 @@ def _cutile_lora_moe(
                 block_size=block_size,
                 config=config,
             )
-        x = infer_cmix_routed_lora_bf16(
+        x = flashrwkv2.infer_cmix_routed_lora_bf16(
             x,
             base,
             a,

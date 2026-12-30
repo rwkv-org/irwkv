@@ -94,8 +94,10 @@ With `expert_weight_only=True`, set `expert_lora_rank` above zero to enable
 routed expert LoRA. The default rank is zero and `expert_lora_scale` defaults
 to 1.0. Each `model.layers.{i}.mlp.experts.{up,down}_proj` takes BF16 factors
 with suffixes `_lora_a` and `_lora_b` of shapes `[experts, rank, in_features]`
-and `[experts, out_features, rank]`. FlashRWKV2's `infer_cmix_routed_lora_bf16`
-adds each scaled update to the FP32 cuTile projection before BF16 rounding.
+and `[experts, out_features, rank]`. For NVFP4, FlashRWKV2's
+`infer_cmix_routed_lora_nvfp4` fuses the packed projection and LoRA update.
+FP8 and BF16 use `infer_cmix_routed_lora_bf16` to add each scaled update
+to the FP32 cuTile projection before BF16 rounding.
 The up projection applies squared ReLU after adding the update.
 
 Independent expert factors require an irwkv version with routed LoRA support.
