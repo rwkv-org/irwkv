@@ -90,6 +90,28 @@ and shared experts stay in BF16. Loading and online updates accept BF16 dense
 weights alongside either BF16 expert weights or packed expert weights with
 their scales.
 
+With `expert_weight_only=True`, set `expert_lora_rank` above zero to enable
+routed expert LoRA. The default rank is zero and `expert_lora_scale` defaults
+to 1.0. Each `model.layers.{i}.mlp.experts.{up,down}_proj` takes BF16 factors
+with suffixes `_lora_a` and `_lora_b` of shapes `[experts, rank, in_features]`
+and `[experts, out_features, rank]`. For NVFP4, FlashRWKV2's
+`infer_cmix_routed_lora_nvfp4` fuses the packed projection and LoRA update.
+FP8 and BF16 use `infer_cmix_routed_lora_bf16` to add each scaled update
+to the FP32 cuTile projection before BF16 rounding.
+The up projection applies squared ReLU after adding the update.
+
+Independent expert factors require an irwkv version with routed LoRA support.
+For standard Transformers inference, use the merged export. With a positive
+`expert_lora_rank` and no checkpoint `quantization_config`, irwkv defaults to
+the HF `low_precision_mode` (`bf16`, `fp8`, or `nvfp4_mixed`). The default
+remains `nvfp4_mixed` when the field is absent. An explicit `--quantization`
+overrides this preference. Use `bf16` to disable quantization.
+
+A base checkpoint may omit all expert factors, which start at zero. Send all
+factors together in one update, possibly across multiple packets. After the
+initial full NCCL sync, omit frozen expert weights and scales while they remain
+resident. Use a full sync for IPC and after level-2 sleep.
+
 Both formats require FlashInfer cuTile. On SM12x, W4A16 needs `tileiras` 13.3
 or later to unpack NVFP4 weights. If cuTile is unavailable, this mode raises
 an error. Omitting the override preserves the default backends and fallbacks.

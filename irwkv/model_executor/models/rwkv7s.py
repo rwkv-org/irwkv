@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from irwkv.config import IrwkvConfig
+from irwkv.config.model import get_rwkv7s_expert_lora_rank
 from irwkv.distributed import get_pp_group
 from irwkv.model_executor.layers.fused_moe import fused_moe
 from irwkv.model_executor.utils import set_weight_attrs
@@ -174,12 +175,31 @@ class Rwkv7sExperts(nn.Module):
         intermediate = config.moe_intermediate_size
         self.precision = precision
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
+        rank = get_rwkv7s_expert_lora_rank(config)
+        scale = getattr(config, "expert_lora_scale", 1.0)
+        if rank:
+            if not self.expert_weight_only:
+                raise ValueError("expert_lora_rank requires expert_weight_only=True")
+            if not (
+                type(scale) in (int, float)
+                and abs(scale) <= torch.finfo(torch.float32).max
+            ):
+                raise ValueError("expert_lora_scale must be a finite FP32 number")
+        self.expert_lora_scale = scale
         # Consume each projection before the transfer buffer is reused.
         self._load_weights_in_place = True
         for name, rows, cols in (
             ("up_proj", intermediate, hidden),
             ("down_proj", hidden, intermediate),
         ):
+            if rank:
+                for suffix, shape in (("a", (rank, cols)), ("b", (rows, rank))):
+                    factor = nn.Parameter(
+                        torch.zeros(experts, *shape, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    )
+                    set_weight_attrs(factor, {"dummy_weight_value": 0.0})
+                    self.register_parameter(f"{name}_lora_{suffix}", factor)
             if precision == "fp8":
                 _register_fp8_weight(self, name, (experts, rows, cols), per_expert=True)
             elif precision == "nvfp4":
@@ -240,6 +260,11 @@ class Rwkv7sExperts(nn.Module):
             down_scale=getattr(self, "down_proj_scale", None),
             up_global_scale=getattr(self, "up_proj_global_scale", None),
             down_global_scale=getattr(self, "down_proj_global_scale", None),
+            up_proj_lora_a=getattr(self, "up_proj_lora_a", None),
+            up_proj_lora_b=getattr(self, "up_proj_lora_b", None),
+            down_proj_lora_a=getattr(self, "down_proj_lora_a", None),
+            down_proj_lora_b=getattr(self, "down_proj_lora_b", None),
+            expert_lora_scale=self.expert_lora_scale,
         )
 
 
