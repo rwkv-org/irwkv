@@ -3092,11 +3092,14 @@ def test_rwkv7s_shared_expert_matches_prefill_in_decode():
         torch.testing.assert_close(prefix, prefill[:rows], rtol=0, atol=0)
 
 
-def test_rwkv7s_fused_moe_empty_tokens():
+@pytest.mark.parametrize("lora", [False, True])
+def test_rwkv7s_fused_moe_empty_tokens(lora):
     from irwkv.model_executor.layers.fused_moe import fused_moe
 
     hidden = torch.empty(0, 128, dtype=torch.bfloat16)
     packed = torch.empty(4, 128, 64, dtype=torch.uint8)
+    a = torch.empty(4, 16, 128, dtype=torch.bfloat16) if lora else None
+    b = torch.empty(4, 128, 16, dtype=torch.bfloat16) if lora else None
     output = fused_moe(
         hidden,
         packed,
@@ -3104,9 +3107,14 @@ def test_rwkv7s_fused_moe_empty_tokens():
         torch.empty(0, 2, dtype=torch.float32),
         torch.empty(0, 2, dtype=torch.int32),
         precision="nvfp4",
+        expert_weight_only=True,
+        up_proj_lora_a=a,
+        up_proj_lora_b=b,
+        down_proj_lora_a=a,
+        down_proj_lora_b=b,
     )
-    assert output.shape == hidden.shape
-    assert output.dtype == hidden.dtype and output.device == hidden.device
+    assert output.shape == hidden.shape and output.device == hidden.device
+    assert output.dtype == (torch.float32 if lora else hidden.dtype)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")

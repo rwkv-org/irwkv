@@ -306,7 +306,8 @@ def fused_moe(
     """Run a routed MLP with squared ReLU on BF16 activations."""
     num_tokens, hidden = hidden_states.shape
     if num_tokens == 0:
-        return hidden_states.new_empty((0, hidden))
+        dtype = torch.float32 if up_proj_lora_a is not None else hidden_states.dtype
+        return hidden_states.new_empty((0, hidden), dtype=dtype)
 
     topk_ids = topk_ids.to(dtype=torch.int32, memory_format=torch.contiguous_format)
     topk_weights = topk_weights.to(
