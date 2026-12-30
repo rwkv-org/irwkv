@@ -335,7 +335,7 @@ class Rwkv7sFeedForward(nn.Module):
             )
         )
         output = flashrwkv2.infer_cmix_deepembed_rosa_forward_varlen(
-            self.experts(mixed, experts, weights),
+            self.experts(mixed, experts, weights).to(mixed.dtype),
             self.shared_experts(mixed),
             normed=normed,
             input_ids=input_ids,

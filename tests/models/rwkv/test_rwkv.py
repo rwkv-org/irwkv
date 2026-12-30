@@ -3208,8 +3208,10 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
     assert _get_lora_workspace.cache_info() == eager_cache
     _get_lora_workspace.cache_clear()
     graph.replay()
-    up = (hidden.float() * gain).bfloat16()
-    expected = up.float().relu().square().bfloat16()
+    up = hidden.float() * gain
+    activated = up.relu().square()
+    high = activated.bfloat16()
+    expected = high.float() + (activated - high).bfloat16().float()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     # Rank-one updates select the first column of each constant input row.
@@ -3221,10 +3223,11 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
     # Token 2 gives expert 2 enough weight to expose premature base rounding.
     ids.sub_(1).remainder_(4)
     graph.replay()
-    up = (values[:, None] * (gain + 0.5 * gains[ids])).bfloat16()
-    activated = up.float().relu().square().bfloat16()
-    down = (0.5 * activated.float()).bfloat16()
-    expected = (down.float() * weights).sum(1, keepdim=True).bfloat16()
+    up = values[:, None] * (gain + 0.5 * gains[ids])
+    activated = up.float().relu().square()
+    high = activated.bfloat16()
+    down = 0.5 * high.float() + (activated - high).bfloat16().float()
+    expected = (down * weights).sum(1, keepdim=True)
     torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
 
 
