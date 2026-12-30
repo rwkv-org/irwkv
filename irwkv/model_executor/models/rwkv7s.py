@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import math
 from itertools import islice
 from typing import Any
 
@@ -9,6 +8,7 @@ import torch
 from torch import nn
 
 from irwkv.config import IrwkvConfig
+from irwkv.config.model import get_rwkv7s_expert_lora_rank
 from irwkv.distributed import get_pp_group
 from irwkv.model_executor.layers.fused_moe import fused_moe
 from irwkv.model_executor.utils import set_weight_attrs
@@ -175,17 +175,17 @@ class Rwkv7sExperts(nn.Module):
         intermediate = config.moe_intermediate_size
         self.precision = precision
         self.expert_weight_only = getattr(config, "expert_weight_only", False) is True
-        rank = getattr(config, "expert_lora_rank", 0)
-        if type(rank) is not int or rank < 0:
-            raise ValueError("expert_lora_rank must be a nonnegative integer")
-        self.expert_lora_scale = getattr(config, "expert_lora_scale", 1.0)
+        rank = get_rwkv7s_expert_lora_rank(config)
+        scale = getattr(config, "expert_lora_scale", 1.0)
         if rank:
             if not self.expert_weight_only:
                 raise ValueError("expert_lora_rank requires expert_weight_only=True")
-            if type(self.expert_lora_scale) not in (int, float) or not math.isfinite(
-                self.expert_lora_scale
+            if not (
+                type(scale) in (int, float)
+                and abs(scale) <= torch.finfo(torch.float32).max
             ):
-                raise ValueError("expert_lora_scale must be a finite number")
+                raise ValueError("expert_lora_scale must be a finite FP32 number")
+        self.expert_lora_scale = scale
         # Consume each projection before the transfer buffer is reused.
         self._load_weights_in_place = True
         for name, rows, cols in (

@@ -143,6 +143,13 @@ def select_rwkv_sampling_profile(
     return profiles["open_think"]
 
 
+def get_rwkv7s_expert_lora_rank(config: Any) -> int:
+    rank = getattr(config, "expert_lora_rank", 0)
+    if type(rank) is not int or rank < 0:
+        raise ValueError("expert_lora_rank must be a nonnegative integer")
+    return rank
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelConfig:
     """Configuration for the model."""
@@ -991,13 +998,10 @@ class ModelConfig:
             "RwkvForCausalLM": ("fp8",),
             "Rwkv7sForCausalLM": ("nvfp4_mixed", "fp8"),
         }.get(self.architecture, ())
-        if (
-            self.quantization is None
-            and checkpoint_config is None
-            and self.architecture == "Rwkv7sForCausalLM"
-            and getattr(self.hf_config, "expert_lora_rank", 0) > 0
-        ):
-            self.quantization = getattr(self.hf_config, "low_precision_mode", None)
+        if self.architecture == "Rwkv7sForCausalLM":
+            rank = get_rwkv7s_expert_lora_rank(self.hf_config)
+            if rank and self.quantization is None and checkpoint_config is None:
+                self.quantization = getattr(self.hf_config, "low_precision_mode", None)
         if self.quantization in ("none", "bf16"):
             if checkpoint_config is not None:
                 raise ValueError(

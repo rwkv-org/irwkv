@@ -110,6 +110,10 @@ def test_rwkv_quantization_validation(
         (0, "bf16", None, None, "nvfp4_mixed"),
         (4, "fp8", "bf16", None, None),
         (4, "bf16", None, "fp8", "fp8"),
+        (None, None, None, None, ValueError),
+        ("4", None, None, None, ValueError),
+        (True, None, "fp8", None, ValueError),
+        (-1, None, None, "fp8", ValueError),
     ],
 )
 def test_rwkv7s_expert_lora_quantization(rank, mode, requested, checkpoint, expected):
@@ -124,8 +128,28 @@ def test_rwkv7s_expert_lora_quantization(rank, mode, requested, checkpoint, expe
             quantization_config={"quant_method": checkpoint} if checkpoint else None
         ),
     )
-    ModelConfig._verify_quantization(config)
-    assert config.quantization == expected
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="expert_lora_rank"):
+            ModelConfig._verify_quantization(config)
+    else:
+        ModelConfig._verify_quantization(config)
+        assert config.quantization == expected
+
+
+@pytest.mark.parametrize("scale", [True, float("nan"), float("inf"), 1e39, -1e39])
+def test_rwkv7s_expert_lora_rejects_invalid_scale(scale):
+    from irwkv.model_executor.models.rwkv7s import Rwkv7sExperts
+
+    config = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        moe_intermediate_size=256,
+        expert_weight_only=True,
+        expert_lora_rank=4,
+        expert_lora_scale=scale,
+    )
+    with pytest.raises(ValueError, match="expert_lora_scale"):
+        Rwkv7sExperts(config)
 
 
 class _FakeStateHandle:
@@ -3123,7 +3147,13 @@ def _require_rwkv7s_moe(precision, expert_weight_only):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize(
     ("precision", "tokens", "intermediate"),
-    [("fp8", 3, 256), ("nvfp4", 3, 192), ("nvfp4", 65, 256)],
+    [
+        ("bf16", 3, 256),
+        ("fp8", 3, 256),
+        ("nvfp4", 3, 192),
+        ("nvfp4", 65, 192),
+        ("nvfp4", 65, 256),
+    ],
 )
 @torch.inference_mode()
 def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
@@ -3143,14 +3173,17 @@ def test_rwkv7s_expert_lora_cuda_graph_replays_updated_factors(
     )
     with torch.device("cuda"):
         experts = Rwkv7sExperts(config, precision=precision)
-        # This gain rounds to 1 in BF16 until the expert update is added.
-        gain = 1 + 2**-9
+        # The quantized base rounds to 1 in BF16 until the expert update is added.
+        gain = 1.0 if precision == "bf16" else 1 + 2**-9
         for name, width in (
             ("up_proj", config.hidden_size),
             ("down_proj", config.moe_intermediate_size),
         ):
             multiplier = (gain if name == "up_proj" else 1) / width
             weight = experts.get_parameter(name)
+            if precision == "bf16":
+                weight.fill_(multiplier)
+                continue
             scale = experts.get_buffer(name + "_scale")
             if precision == "nvfp4":
                 weight.fill_(0x22)  # Two E2M1 ones.
