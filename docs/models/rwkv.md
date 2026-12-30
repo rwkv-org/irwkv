@@ -97,8 +97,10 @@ with suffixes `_lora_a` and `_lora_b` of shapes `[experts, rank, in_features]`
 and `[experts, out_features, rank]`. For NVFP4, FlashRWKV2's
 `infer_cmix_routed_lora_nvfp4` fuses the packed projection and LoRA update.
 FP8 and BF16 use `infer_cmix_routed_lora_bf16` to add each scaled update
-to the FP32 cuTile projection before BF16 rounding.
-The up projection applies squared ReLU after adding the update.
+to the FP32 cuTile projection. ReLU² uses the FP32 sum. Two BF16 parts
+carry its high and low bits through the frozen down projection, while the
+adapter consumes the high part. The token owner combines the FP32 expert
+outputs in router order. ChannelMix rounds once after adding the residual.
 
 Independent expert factors require an irwkv version with routed LoRA support.
 For standard Transformers inference, use the merged export. With a positive

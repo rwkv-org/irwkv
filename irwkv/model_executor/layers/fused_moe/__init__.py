@@ -213,18 +213,13 @@ def _cutile_lora_moe(
 
     routing = moe._permute(topk_ids, experts, block_size, workspace)
     x = hidden_states
+    low = None
     for key, (a, b), k, relu_squared in (
         ("w1", up_lora, top_k, True),
         ("w2", down_lora, 1, False),
     ):
-        # Preserve the ReLU² tail across the BF16 tensor-core boundary.
-        low = None
-        if not relu_squared:
-            high = x.bfloat16()
-            low = (x - high).bfloat16()
-            x = high
         if precision == "nvfp4":
-            x = flashrwkv2.infer_cmix_routed_lora_nvfp4(
+            projected = flashrwkv2.infer_cmix_routed_lora_nvfp4(
                 x,
                 weights[key],
                 weights[f"{key}_scale"],
@@ -236,14 +231,23 @@ def _cutile_lora_moe(
                 top_k=k,
                 scaling=scaling,
                 relu_squared=relu_squared,
-                fp32_output=True,
+                fp32_output=not relu_squared,
                 x_low=low,
+                split_output=relu_squared,
             )
+            if relu_squared:
+                x, low = projected
+            else:
+                x = projected
             continue
 
         # Unsorted output keeps each route in its original token/top-k slot.
         base = scratch[: assignments * b.shape[1]].view(assignments, b.shape[1])
 
+        if not relu_squared:
+            high = x.bfloat16()
+            low = (x - high).bfloat16()
+            x = high
         project(key, k, x, base)
         if low is not None:
             tail = torch.empty_like(base)

@@ -334,8 +334,10 @@ class Rwkv7sFeedForward(nn.Module):
                 validated_metadata=metadata.validated_metadata,
             )
         )
+        routed = self.experts(mixed, experts, weights)
+        wide = routed.dtype == torch.float32
         output = flashrwkv2.infer_cmix_deepembed_rosa_forward_varlen(
-            self.experts(mixed, experts, weights).to(mixed.dtype),
+            routed,
             self.shared_experts(mixed),
             normed=normed,
             input_ids=input_ids,
@@ -346,8 +348,10 @@ class Rwkv7sFeedForward(nn.Module):
             rosa_tokens=rosa_tokens,
             rosa_emb=self.rosa_emb.weight,
             rosa_proj=self.rosa_proj.weight,
+            residual=summed if wide else None,
         )
-        return output, summed
+        # The wide epilogue already added the residual before its BF16 store.
+        return output, summed.zero_() if wide else summed
 
 
 class Rwkv7sDecoderLayer(RwkvDecoderLayer):
@@ -371,7 +375,11 @@ class Rwkv7sDecoderLayer(RwkvDecoderLayer):
                 self.mlp.gate.top_k
             )
             hidden_states = self.mlp.experts(mixed, routes, scores.sigmoid())
-            return hidden_states + self.mlp.shared_experts(mixed), residual, value
+            return (
+                (hidden_states + self.mlp.shared_experts(mixed)).to(mixed.dtype),
+                residual,
+                value,
+            )
 
         assert state is not None and input_ids is not None and rosa_tokens is not None
         attention_shift, wkv_state, feed_forward_shift = state
