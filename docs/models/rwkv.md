@@ -83,8 +83,10 @@ Graphs remain enabled with the default CUDA configuration.
 For native RWKV-7S routed LoRA use `--quantization nvfp4_mixed` and set
 `native_nvfp4_lora=True` and `expert_lora_rank` to the adapter rank in the HF
 config. Keep `expert_weight_only=False`. Both projections in each interior
-layer use FlashInfer per-token NVFP4. After squared ReLU the down projection
-processes the frozen activation and its change in independently scaled rows.
+layer use FlashInfer per-token NVFP4 for the frozen base. The down projection
+reuses the packed weight tile for the change in squared ReLU activation.
+Both this change and the FP32 LoRA rank projection use two BF16 components
+with FP32 accumulation.
 The edge layers use W8A16. Expert outputs and the residual stream retain FP32
 through loop gates and pipeline transfers. TimeMix and shared projections
 consume BF16 normalized activations. The adapter factors follow the layout below.

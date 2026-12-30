@@ -164,20 +164,10 @@ def _cutile_lora_moe(
     experts, intermediate, _ = up_lora[1].shape
     stream = torch.cuda.current_stream(hidden_states.device)
     block_size = 16 if assignments <= 16 * experts else 32
-    # Captured pointers must belong to the graph pool, independent of eager eviction.
-    capturing = torch.cuda.is_current_stream_capturing()
-    allocate = _allocate_lora_workspace if capturing else _get_lora_workspace
-    workspace = allocate(
-        hidden_states.device,
-        experts,
-        top_k,
-        tokens if capturing else 1 << max(6, (tokens - 1).bit_length()),
-        block_size,
-        stream.cuda_stream,
-    )
     if precision != "nvfp4":
         scratch = torch.empty(
-            assignments * max(intermediate, hidden),
+            assignments
+            * (intermediate if native_nvfp4_lora else max(intermediate, hidden)),
             dtype=torch.float32,
             device=hidden_states.device,
         )
@@ -210,49 +200,82 @@ def _cutile_lora_moe(
                     config=config,
                 )
 
-    routing = moe._permute(topk_ids, experts, block_size, workspace)
     if native_nvfp4_lora and precision == "nvfp4":
         from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
-        ids, order = topk_ids.flatten().sort()
-        indptr = torch.searchsorted(
-            ids,
-            torch.arange(experts + 1, device=ids.device, dtype=ids.dtype),
-            out_int32=True,
+        block_size = 16
+        layout = cmix_grouped_nvfp4_layout(topk_ids.flatten(), experts)
+        routing = layout[3], layout[4], layout[0][-1:]
+    else:
+        # Keep captured pointers in the graph pool across eager evictions.
+        capturing = torch.cuda.is_current_stream_capturing()
+        allocate = _allocate_lora_workspace if capturing else _get_lora_workspace
+        workspace = allocate(
+            hidden_states.device,
+            experts,
+            top_k,
+            tokens if capturing else 1 << max(6, (tokens - 1).bit_length()),
+            block_size,
+            stream.cuda_stream,
         )
-        layout = cmix_grouped_nvfp4_layout(ids, indptr, order)
+        routing = moe._permute(topk_ids, experts, block_size, workspace)
 
-        def pack(key: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            return (
-                weights[key],
-                weights[f"{key}_scale"].view(torch.uint8),
-                weights[f"{key}_global_scale"],
-            )
+    if native_nvfp4_lora:
+        if precision == "nvfp4":
 
-        up = cmix_grouped_nvfp4_mm(hidden_states, pack("w1"), *layout, top_k=top_k)
-        activated = flashrwkv2.infer_cmix_routed_lora_bf16(
-            hidden_states,
+            def pack(key: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return (
+                    weights[key],
+                    weights[f"{key}_scale"].view(torch.uint8),
+                    weights[f"{key}_global_scale"],
+                )
+
+            up = cmix_grouped_nvfp4_mm(hidden_states, pack("w1"), *layout, top_k=top_k)
+        else:
+            up = scratch[: assignments * intermediate].view(assignments, intermediate)
+            project("w1", top_k, hidden_states, up)
+        h = flashrwkv2.cmix_routed_lora_h(
+            hidden_states, up_lora[0], *routing, block_size=block_size, top_k=top_k
+        )
+        activated = flashrwkv2.cmix_routed_lora_expand(
+            h,
+            up_lora[1],
             up,
-            *up_lora,
             *routing,
             block_size=block_size,
-            top_k=top_k,
             scaling=scaling,
             relu_squared=True,
-            fp32_output=True,
         )
-        down = cmix_grouped_nvfp4_mm(activated, pack("w2"), *layout, base_up=up)
-        result = flashrwkv2.infer_cmix_routed_lora_bf16(
-            activated.bfloat16(),
-            down,
-            *down_lora,
-            *routing,
-            block_size=block_size,
-            top_k=1,
-            scaling=scaling,
-            relu_squared=False,
-            fp32_output=True,
+        h = flashrwkv2.cmix_routed_lora_h(
+            activated, down_lora[0], *routing, block_size=block_size, top_k=1
         )
+        if precision == "nvfp4":
+            result = flashrwkv2.cmix_grouped_nvfp4_down(
+                activated, up, pack("w2"), layout, h, down_lora[1], scaling
+            )
+        else:
+            frozen = up.relu().square()
+            tail = torch.empty(
+                (assignments, hidden), dtype=torch.float32, device=up.device
+            )
+
+            def down(rows: torch.Tensor) -> torch.Tensor:
+                high = rows.bfloat16()
+                out = torch.empty_like(tail)
+                project("w2", 1, high, out)
+                project("w2", 1, (rows - high).bfloat16(), tail)
+                return out.add_(tail)
+
+            delta = flashrwkv2.cmix_routed_lora_expand(
+                h,
+                down_lora[1],
+                down(activated - frozen),
+                *routing,
+                block_size=block_size,
+                scaling=scaling,
+                relu_squared=False,
+            )
+            result = down(frozen).add_(delta)
         return _combine_lora(result, topk_weights)
 
     x = hidden_states
